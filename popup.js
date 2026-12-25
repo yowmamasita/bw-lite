@@ -1,6 +1,6 @@
 import * as bw from './bw.js';
 import { fillTab } from './autofill.js';
-import { withStateLock, mutateAccounts } from './coord.js';
+import { withLock, withStateLock, mutateAccounts } from './coord.js';
 
 const app = document.getElementById('app');
 const local = chrome.storage.local, session = chrome.storage.session; // session = memory only, gone when the browser quits
@@ -686,10 +686,10 @@ async function saveItem(a, item, value, authorize = async () => true) {
     if (!await authorize()) return;
     const sessionKey = await session.get(`${a.id}:key`);
     if (acct(a.id) === a && keys[a.id] && sessionKey[`${a.id}:key`] === bw.b64(keys[a.id])) {
-      await storeCipher(a, raw, !!item).catch((e) => { throw new Error(`Saved, but this list could not be updated; sync instead of saving again (${e.message})`); });
+      await storeCipher(a, raw, !!item);
       saved = true;
     }
-  });
+  }).catch((e) => { throw new Error(`Saved, but this list could not be updated; sync instead of saving again (${e.message})`); });
   return saved;
 }
 
@@ -1055,6 +1055,8 @@ function saveView() {
   const close = closeSave;
   const valid = () => sv && sv.expires === expires && Number.isFinite(expires) && expires > Date.now();
   saveTimer = setTimeout(() => sv?.expires === expires && close(), Math.max(0, expires - Date.now()));
+  const isSaved = async () => (await Promise.all(unlocked().map(latestList))).some((list, n) => list.some((i) => i.password === password
+    && (i.username || '').toLowerCase() === (username || '').toLowerCase() && bw.matches(i, `${origin}/`, equiv.get(unlocked()[n]?.id))));
   const target = kind === 'add' && unlocked().length > 1 && h('select', {}, unlocked().map((a) => h('option', { value: a.id }, a.label)));
   // the logins an update can mean: the same username may be saved for several apps of one site
   const choices = (kind === 'update' && sv.choices || []).filter((c) => keys[c.a]);
@@ -1071,11 +1073,11 @@ function saveView() {
       if (!a || !keys[a.id]) return close();
       const item = choice ? await loadItem(choice) : null;
       if (!valid()) return close();
-      if (!item && vault.some((i) => i.password === password && (i.username || '').toLowerCase() === (username || '').toLowerCase() && bw.matches(i, `${origin}/`, equiv.get(i.a)))) return close(); // saved from another tab
       if (item?.password === password) return close(); // saved elsewhere meanwhile
       if (item && (item.username !== choice.username || item.rev !== choice.rev)) throw new Error('This login changed meanwhile; update it by hand');
-      const saved = await saveItem(a, item, item ? { ...item, password }
-        : { name: new URL(origin).hostname, username, password, totp: '', notes: '', uris: [origin] }, valid);
+      // one at a time, so that the second of two tabs offering a login sees it saved
+      const saved = await withLock('bwlite:offer', async () => !(!item && await isSaved()) && saveItem(a, item, item ? { ...item, password }
+        : { name: new URL(origin).hostname, username, password, totp: '', notes: '', uris: [origin] }, valid));
       if (!saved) return close();
       close();
     }),

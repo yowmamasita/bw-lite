@@ -746,11 +746,15 @@ test('one login offered in two tabs is saved once', async () => {
     await bar(p);
     tabs.push([p, await reviewSave(p)]);
   }
-  for (const [p, w] of tabs) {
-    await button(w, 'Save');
-    await gone(w);
-    await p.close();
-  }
+  let release;
+  const held = new Promise((r) => (release = r)), before = server.log.length;
+  server.delay = (path) => path === '/api/ciphers' && held;
+  for (const [, w] of tabs) await button(w, 'Save'); // the second while the first is on its way
+  await until('the first save', () => server.log.slice(before).includes('POST /api/ciphers'));
+  await sleep(200);
+  server.delay = null;
+  release();
+  for (const [p, w] of tabs) await gone(w), await p.close();
   const made = (await Promise.all([work, ben].map(async (u) => (await decrypted(u)).filter((i) => i.username === 'twotabs').map((i) => [u, i.id])))).flat();
   assert.equal(made.length, 1);
 });
