@@ -128,7 +128,7 @@ console.log('argon2id ok');
   const s = { server: 'https://vault.example', tokens: { access: `x.${Buffer.from('{"sub":"user"}').toString('base64url')}.x`, expires: Date.now() + 60e3 } }, realFetch = globalThis.fetch;
   let sent, privateKey = official.privateKey;
   globalThis.fetch = async (_u, o) => (assert.equal(o.headers['Bitwarden-Client-Version'], '2026.10.1', 'V2 needs it, and from 2026.11.1 on logins may come with parts left out'),
-    o.body && (sent = JSON.parse(o.body)), { ok: true, text: async () => JSON.stringify({ privateKey }) });
+    o.body && (sent = JSON.parse(o.body)), { ok: true, text: async () => JSON.stringify({ id: 'i', privateKey }) });
   // an edit keeps everything this extension doesn't show
   await bw.saveCipher(s, key, login, { ...login, name: 'Näme', password: 'pw5', uris: ['https://b.example', 'https://new.example'] });
   let after = await inside(sent);
@@ -235,12 +235,25 @@ console.log('argon2id ok');
     await assert.rejects(bw.saveCipher(s, v1, mineItem, { name: 'x', uris: [] }, () => { calls.push('go'); throw new Error('Cancelled'); }), /Cancelled/);
     await assert.rejects(bw.saveCipher(s, v1, mineItem, { name: 'x', uris: [] }), /may have been saved/);
     assert.deepEqual(calls, ['GET', 'go', 'GET', 'PUT']);
+    // a token that runs out during the checks is renewed before that moment, not after it
+    const order = [], short = { ...s, onTokens: () => {}, tokens: { ...s.tokens, refresh: 'r', expires: Date.now() + 90e3 } };
+    globalThis.fetch = async (u, o) => (order.push(`${o.method} ${new URL(u).pathname.split('/').at(-1)}`), { ok: true, json: async () => ({ access_token: s.tokens.access, expires_in: 3600 }), text: async () => JSON.stringify({ id: 'n', privateKey: mine }) });
+    await bw.saveCipher(short, v1, null, { name: 'x', uris: [] }, () => { order.push('go'); });
+    assert.deepEqual(order, ['GET profile', 'POST token', 'go', 'POST ciphers', 'GET profile']);
+    // a token answer that was cut off or is something else is not kept
+    for (const json of [async () => { throw new DOMException('cut off', 'TimeoutError'); }, async () => ({}), async () => { throw new SyntaxError('a page'); }]) {
+      const old = { access: 'old', refresh: 'r', expires: 0 }, t = { ...s, tokens: old, onTokens: () => assert.fail('kept') };
+      globalThis.fetch = async () => ({ ok: true, json });
+      await assert.rejects(bw.api(t, '/accounts/profile'), /cut off|did not answer as/);
+      assert.equal(t.tokens, old);
+    }
     globalThis.fetch = fetchNow;
   }
   // a new login whose answer is lost may be there already; one that was refused is not
   privateKey = null; // an account without one can save too
   const answering = globalThis.fetch;
-  for (const [post, says] of [[() => { throw new TypeError('Failed to fetch'); }, /may have been saved/], [() => ({ ok: false, status: 502, text: async () => '' }), /may have been saved/], [() => ({ ok: false, status: 400, text: async () => 'no' }), /^Error: POST .ciphers failed \(400\)/]]) {
+  for (const [post, says] of [[() => { throw new TypeError('Failed to fetch'); }, /may have been saved/], [() => ({ ok: false, status: 502, text: async () => '' }), /may have been saved/],
+    [() => ({ ok: true, text: async () => '' }), /may have been saved/], [() => ({ ok: true, text: async () => '{}' }), /may have been saved/], [() => ({ ok: false, status: 400, text: async () => 'no' }), /^Error: POST .ciphers failed \(400\)/]]) {
     globalThis.fetch = async (u, o) => (o.method === 'POST' ? post() : answering(u, o));
     await assert.rejects(bw.saveCipher(s, key, null, { name: 'x', uris: [] }), says);
   }
@@ -378,7 +391,7 @@ assert.deepEqual(bw.forSite(grouped, 'https://shared.example/', (i) => perVaultE
 { // an edited URL keeps the match type of the URL in its place
   const k = crypto.getRandomValues(new Uint8Array(64)), realFetch = globalThis.fetch;
   let body;
-  globalThis.fetch = async (_, o) => (o.body && (body = JSON.parse(o.body)), { ok: true, text: async () => '{}' });
+  globalThis.fetch = async (_, o) => (o.body && (body = JSON.parse(o.body)), { ok: true, text: async () => '{"id":"i"}' });
   const s = { server: 'https://vault.example', tokens: { access: `x.${btoa('{"sub":"u"}')}.y`, expires: Infinity } };
   const old = { id: 'c', key: k, uris: ['https://old.example'], raw: { id: 'c', login: { uris: [{ uri: '2.x', match: 3 }] } } };
   await bw.saveCipher(s, k, old, { name: 'n', uris: ['https://new.example'] }).finally(() => (globalThis.fetch = realFetch));

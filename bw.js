@@ -109,7 +109,7 @@ async function rsaDecrypt(s, pkcs8) {
 
 async function post(url, body, headers = {}) {
   const r = await fetch(url, { method: 'POST', headers: { ...CLIENT, ...headers }, body, signal: AbortSignal.timeout(30e3) });
-  return { ok: r.ok, status: r.status, json: await r.json().catch(() => ({})) };
+  return { ok: r.ok, status: r.status, json: await r.json().catch((e) => { if (e instanceof SyntaxError) return {}; throw e; }) }; // cut off is not the same as empty
 }
 
 // salt: only one that is really another than the email. The official apps ignore it and use the email in lower case, so one
@@ -124,7 +124,10 @@ export async function prelogin(server, email) {
   throw new Error('Could not reach the server (prelogin failed)');
 }
 
-const tokens = (j) => ({ access: j.access_token, refresh: j.refresh_token, expires: Date.now() + j.expires_in * 1000 });
+const tokens = (j) => {
+  if (typeof j.access_token !== 'string' || !(j.expires_in > 0)) throw new Error('The server did not answer as a Bitwarden server does; try again');
+  return { access: j.access_token, refresh: j.refresh_token, expires: Date.now() + j.expires_in * 1000 };
+};
 
 // code: {kind: '2fa', value, provider} or {kind: 'device', value} on the second attempt, after login threw an error with .need
 // set; {kind: 'send'} asks for a new code by email. provider: 0 authenticator app, 1 email. An emailed code was sent when that
@@ -188,8 +191,9 @@ export async function refresh(server, refreshToken) {
 }
 
 // s: {server, tokens, onTokens(tokens)}; refreshes the access token when it is about to expire.
+const renew = async (s, ahead = 60e3) => { if (Date.now() > s.tokens.expires - ahead) await s.onTokens?.((s.tokens = await refresh(s.server, s.tokens.refresh))); };
 export async function api(s, path, method = 'GET', body) {
-  if (Date.now() > s.tokens.expires - 60e3) await s.onTokens?.((s.tokens = await refresh(s.server, s.tokens.refresh)));
+  await renew(s);
   const r = await fetch(urls(s.server).api + path, {
     method, body: body && JSON.stringify(body),
     signal: path.startsWith('/sync') ? undefined : AbortSignal.timeout(30e3), // a big vault may take longer
@@ -304,11 +308,15 @@ export async function saveCipher(s, userKey, item, v, beforeWrite = () => {}) {
   c.encryptedFor = JSON.parse(atob(s.tokens.access.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).sub; // user id from the JWT
   if (v2 && !c.organizationId) c.encryptedByKeyId = cose.keyId(userKey); // a server with another key by now refuses it
   if (item) c.lastKnownRevisionDate = c.revisionDate;
-  const write = () => (item ? api(s, `/ciphers/${item.id}`, 'PUT', c) : api(s, '/ciphers', 'POST', c)).catch((e) => {
+  const write = () => (item ? api(s, `/ciphers/${item.id}`, 'PUT', c) : api(s, '/ciphers', 'POST', c)).then((saved) => {
+    if (!saved?.id) throw new Error('empty'); // a proxy's page, or nothing at all
+    return saved;
+  }).catch((e) => {
     if (/failed \(4\d\d\)/.test(e.message)) throw e; // refused
     throw new Error(`No proper answer from the server, the login may have been saved. Sync and look before trying again (${e.message})`); // a new one would be there twice
   });
   const send = async () => {
+    await renew(s, 120e3); // well before write() would, so that nothing comes between the two
     await beforeWrite();
     const saved = await write();
     // V2 servers compare encryptedByKeyId. For V1 only looking again shows a key that changed between the check above and the save.
