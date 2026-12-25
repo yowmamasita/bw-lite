@@ -115,7 +115,10 @@ const PAGES = {
   '/disabled': `<form method=post action=/welcome><input id=who name=username value=bob@fixed disabled><input type=password id=old><input type=password id=pw><button id=go>Change</button></form>`,
   '/hiddenname': `<form method=post action=/welcome><input name=username autocomplete=username value=bob@fixed style="display:none"><input type=password id=old><input type=password id=pw><button id=go>Change</button></form>`,
   '/namelast': `<form method=post action=/welcome><input type=password id=old><input type=password id=pw><input name=username autocomplete=username value=bob@fixed style="display:none"><button id=go>Change</button></form>`,
-  '/company': `<form method=post action=/welcome><input id=company name=login_company><input id=user name=account><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
+  '/company': `<form method=post action=/welcome><input id=acct name=account><input id=company name=login_company><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
+  '/company2': `<form method=post action=/welcome><input id=company name=login_company><input id=acct name=kunde><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
+  '/recovery': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.type='text';pw.name='recovery_code';pw.value='';this.id='verify'">Next</button>`,
+  '/swap2': `<form method=post action=/welcome><input id=user type=email name=email><input id=pw type=password name=user[password]><button type=button id=show onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;pw.replaceWith(n)">Show</button><button id=go>Sign in</button></form>`,
   '/swap': `<form method=post action=/welcome><input id=user type=email name=email><input id=pw type=password name=password><button type=button id=show onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;n.placeholder='Visible';pw.replaceWith(n)">Show</button><button id=go>Sign in</button></form>`,
   '/reset': `<form method=post action=/welcome><input type=email id=user><input type=password id=pw autocomplete=new-password><input type=password id=again><button id=go formnovalidate>Cancel</button></form>`,
   '/honeypot': `<form><input name=username id=user><input name=email style="position:absolute;left:-9999px" id=trap><input name=x tabindex=-1 id=trap2><input type=password id=pw></form>`,
@@ -529,6 +532,17 @@ test('shortcut fills the top login, but never a re-prompt one, and survives a st
   p = await shortcut('site');
   await until('the fill past the passkey', async () => (await value(p, '#pw')) === 'pw-ben');
   await p.close();
+  // the only one there is, but the browser filled another login: not its username beside that password
+  await s.eval(async (k) => {
+    const list = JSON.parse((await chrome.storage.session.get(k))[k]);
+    await chrome.storage.session.set({ [k]: JSON.stringify(list.map((i) => (i.id === 'only-a-passkey' ? { ...i, username: 'pk', uris: ['https://new.example'], m: undefined } : i))) });
+  }, k);
+  p = await visit(url('new'));
+  await p.eval(() => { document.getElementById('user').value = 'bob'; document.getElementById('pw').value = 'pw-browser'; });
+  await (await b.worker()).eval(async () => { chrome.commands.onCommand.dispatch('autofill', (await chrome.tabs.query({ url: '*://new.example/*' }))[0]); });
+  await sleep(500);
+  assert.deepEqual([await value(p, '#user'), await value(p, '#pw')], ['bob', 'pw-browser']);
+  await p.close();
   await s.eval(async ([k, v, used]) => { await chrome.storage.session.set({ [k]: v }); await (used ? chrome.storage.local.set({ used }) : chrome.storage.local.remove('used')); }, [k, v, used]);
   await s.close();
   p = await shortcut('reprompt');
@@ -839,13 +853,13 @@ test('a sign-up form: the email is the username, not the display name', async ()
   await p.close();
 });
 
-test('a company field beside the account is not the username', async () => {
-  const p = await visit(url('site', '/company'));
+for (const page of ['/company', '/company2']) test(`a company field beside the account is not the username: ${page.slice(1)}`, async () => {
+  const p = await visit(url('site', page));
   const popup = await toolbarPopup(p);
   await button(popup, 'Fill');
   await gone(popup);
   assert.deepEqual([await value(p, '#company'), await value(p, '#pw')], ['', 'pw-ben']);
-  assert.notEqual(await value(p, '#user'), '');
+  assert.notEqual(await value(p, '#acct'), '');
   await p.close();
 }, 'Chrome');
 
@@ -860,7 +874,32 @@ for (const page of ['/fixed', '/disabled', '/hiddenname', '/namelast']) test(`a 
   await p.close();
 });
 
-for (const [typed, fixed] of [['half', 'half-whole'], ['wrng', 'wrong']]) test(`a password finished in the field that Show put in its place is saved whole: ${fixed}`, async () => {
+for (const page of ['/swap', '/swap2']) test(`a password corrected in the field that Show put in its place is not offered as it was: ${page.slice(1)}`, async () => {
+  const p = await visit(url('step', page));
+  await p.click('#user'); await p.type('swap@step.example');
+  await p.click('#pw'); await p.type('wrng');
+  await p.press('Escape');
+  await p.click('#show');
+  await p.eval(() => { const i = document.getElementById('pw'); i.focus(); i.value = ''; });
+  await p.type('wrong');
+  await p.click('#go');
+  await waitAt(p, '/welcome');
+  await sleep(300);
+  assert.equal(await has(p, 'bwlite-save'), false);
+  await p.close();
+});
+
+test('a recovery code typed into the reused password field is not saved', async () => {
+  const s = await popupTab(), p = await visit(url('step', '/recovery'));
+  await submitLogin(p, 'rec-user', 'pw-real');
+  await p.click('#pw'); await p.type('ABCD-EFGH');
+  await p.click('#verify');
+  await sleep(200);
+  assert.ok(!JSON.stringify(await storage(s, 'session')).includes('ABCD-EFGH'));
+  await p.close(); await s.close();
+});
+
+for (const [typed, fixed] of [['half', 'half-whole']]) test(`a password finished in the field that Show put in its place is saved whole: ${fixed}`, async () => {
   const p = await visit(url('step', '/swap'));
   await p.click('#user'); await p.type('swap@step.example');
   await p.click('#pw'); await p.type(typed);

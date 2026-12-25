@@ -173,7 +173,8 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
   const { [key]: old } = await session.get(key);
   const prev = old && now - old.at <= 60e3 && old.origin === origin ? old : null;
   // Unclear whose or what this password is: offer nothing rather than the wrong thing.
-  const sent = !!(prev?.offer || prev?.sent); // a password, a moment ago
+  // a password was sent a moment ago, also on another address of the site
+  const sent = !!(old && now - old.at <= 60e3 && (old.offer || old.sent) && bw.baseDomain(new URL(old.origin).hostname) === bw.baseDomain(page.hostname));
   const unclear = async () => { await dropOffers(tabId); await session.set({ [key]: { at: now, username: '', url, origin, unsure: true, sent } }); };
   const changing = current && current !== password; // and not a new password typed twice
   const more = prev?.offer && password.startsWith(prev.offer.password); // typed on after a click on "show password"
@@ -206,9 +207,9 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
   if (/^\d{1,10}$/.test(password) && ((sent && !more) || prev?.unsure || !username || same.some((i) => !digits(i.password)))) return unclear();
   const can = same.filter((i) => i.edit !== false); // the others are read-only: shared by an organization
   if (same.length && !can.length) return unclear();
-  await dropOffers(tabId, { a: can[0]?.a, id: can[0]?.id, username: can[0]?.username ?? username, password }); // this one is newer
   const offer = can.length ? { kind: 'update', a: can[0].a, id: can[0].id, username: can[0].username,
     choices: can.map((i) => ({ a: i.a, id: i.id, name: i.name, username: i.username, uris: i.uris, rev: i.rev })) } : { kind: 'add', username };
+  await dropOffers(tabId, { ...offer, password }); // this one is newer
   // domain: sign-in often lands on another subdomain (login.example.com -> app.example.com)
   await session.set({ [key]: { at: now, username, url, origin, offer: { ...offer, password, origin, domain: bw.baseDomain(page.hostname) } } });
   // a single-page app may have moved on before this was stored; onUpdated then found nothing to offer
@@ -244,7 +245,7 @@ async function offerSave(tabId, tab) {
 }
 // Every offer of a tab, its bar and a window reviewing one; not those for this same login, if given.
 async function dropOffers(tabId, but) {
-  const same = (r) => but && ['a', 'id', 'username', 'password'].every((k) => r[k] === but[k]);
+  const what = (o) => JSON.stringify([o.kind, o.username, o.password, o.choices?.map((c) => [c.a, c.id])]), same = (r) => but && what(r) === what(but);
   const offers = Object.entries(await session.get(null)).filter(([k, r]) => k.startsWith('save:') && r?.tabId === tabId && !same(r)).map(([k]) => k);
   if (!offers.length) return;
   await session.remove(offers);

@@ -584,6 +584,7 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
     ['masked code on the next page, a PIN is saved', [{ ...A, password: '1234' }], [send('alice', 'x'), next, send('alice', '654321')], none],
     ['masked code after a new PIN', [], [send('carol', '9876'), next, send('carol', '654321')], none],
     ['masked code at an address the login is not for', [{ ...A, m: [3], uris: ['https://two.example/login'] }], [send('alice', 'pw-a'), next, send('alice', '123456', { on: '/verify' })], none],
+    ['masked code on another address of the site', [{ ...A, m: [1] }], [send('alice', 'pw-a'), next, send('alice', '123456', { on: 'verify.' })], none],
     ['a PIN typed on after a click on Show', [{ ...A, password: '1234' }], [send('alice', '98'), send('alice', '9876')], update('A', '9876')],
     ['a PIN for a PIN', [{ ...A, password: '1234' }], [send('alice', '9876')], update('A', '9876')],
     ['a new PIN', [], [send('carol', '9876')], add('carol', '9876')],
@@ -601,7 +602,7 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
     for (const step of steps) {
       if (step === next) await moved();
       else if (step === wait) await sessionStore.set({ 'pending:13': { ...sessionStore.data.get('pending:13'), at: Date.now() - 61e3 } });
-      else await sendRuntime({ bwliteSubmit: step }, { ...tab, url: `https://two.example${step.on || '/login'}` });
+      else await sendRuntime({ bwliteSubmit: step }, { ...tab, url: step.on === 'verify.' ? 'https://verify.two.example/' : `https://two.example${step.on || '/login'}` });
     }
     await moved();
     const all = offers().map((o) => `${o.kind} ${o.kind === 'add' ? o.username : o.choices.map((c) => c.id)} ${o.password}`);
@@ -626,6 +627,15 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
   await sendRuntime({ bwliteSubmit: change('alice', 'pw-2', 'x') }, tab);
   await moved();
   assert.deepEqual(offers().map((o) => o.id), ['A2']);
+  // and one that leaves less to choose from
+  await fresh([A, { ...A, id: 'A2', password: 'pw-2' }]);
+  await sendRuntime({ bwliteSubmit: send('alice', 'x') }, tab);
+  await moved();
+  const [k2] = [...sessionStore.data.keys()].filter((x) => x.startsWith('save:'));
+  await sessionStore.set({ [k2]: { ...sessionStore.data.get(k2), opened: true } });
+  await sendRuntime({ bwliteSubmit: change('alice', 'pw-a', 'x') }, tab);
+  await moved();
+  assert.deepEqual(offers().map((o) => o.choices.map((c) => c.id)), [['A']], 'a review window with more to choose from');
   // a redirect page's bar goes away after the next username was already sent
   await fresh([A]);
   await sendRuntime({ bwliteSubmit: send('typo', 'x') }, tab);
