@@ -310,7 +310,7 @@ export async function saveCipher(s, userKey, item, v, beforeWrite = () => {}) {
   if (v2 && !c.organizationId) c.encryptedByKeyId = cose.keyId(userKey); // a server with another key by now refuses it
   if (item) c.lastKnownRevisionDate = c.revisionDate;
   const write = () => (item ? api(s, `/ciphers/${item.id}`, 'PUT', c) : api(s, '/ciphers', 'POST', c)).then((saved) => {
-    if (!saved?.id) throw new Error('empty'); // a proxy's page, or nothing at all
+    if (!saved?.id || typeof saved.revisionDate !== 'string') throw new Error('not a login'); // a proxy's page, or nothing at all
     return saved;
   }).catch((e) => {
     if (/failed \(4\d\d\)/.test(e.message)) throw e; // refused
@@ -323,9 +323,11 @@ export async function saveCipher(s, userKey, item, v, beforeWrite = () => {}) {
     // V2 servers compare encryptedByKeyId. For V1 only looking again shows a key that changed between the check above and the save.
     if (!v2 && privateKey && !c.organizationId) {
       let timer;
-      const now = await Promise.race([api(s, '/accounts/profile').then((p) => p.privateKey, () => null), new Promise((r) => { timer = setTimeout(r, v.passkey ? 3000 : 20e3); })]); // a site waits for its passkey
+      const now = await Promise.race([api(s, '/accounts/profile').then((p) => p.privateKey, () => null), new Promise((r) => { timer = setTimeout(r, 20e3); })]); // a site waits a minute or more for its passkey
       clearTimeout(timer);
-      if (!now && !v.passkey) throw new Error('Saved, but the server did not answer the check after it. Sync and look at the login instead of saving again');
+      // the site must not get a passkey that may be impossible to open later
+      if (!now) throw new Error(v.passkey ? 'The site was not given this passkey: it was saved, but the server did not answer the check after it. Sync, remove it and try again'
+        : 'Saved, but the server did not answer the check after it. Sync and look at the login instead of saving again');
       if (now && !await decrypt(now, userKey).catch(() => null)) throw new Error('The encryption key of this account changed during the save, so other apps cannot open this login. Keep what you entered, log in again with Add vault and save it once more');
     }
     return saved;

@@ -128,7 +128,7 @@ console.log('argon2id ok');
   const s = { server: 'https://vault.example', tokens: { access: `x.${Buffer.from('{"sub":"user"}').toString('base64url')}.x`, expires: Date.now() + 60e3 } }, realFetch = globalThis.fetch;
   let sent, privateKey = official.privateKey;
   globalThis.fetch = async (_u, o) => (assert.equal(o.headers['Bitwarden-Client-Version'], '2026.10.1', 'V2 needs it, and from 2026.11.1 on logins may come with parts left out'),
-    o.body && (sent = JSON.parse(o.body)), { ok: true, text: async () => JSON.stringify({ id: 'i', privateKey }) });
+    o.body && (sent = JSON.parse(o.body)), { ok: true, text: async () => JSON.stringify({ id: 'i', revisionDate: 'd', privateKey }) });
   // an edit keeps everything this extension doesn't show
   await bw.saveCipher(s, key, login, { ...login, name: 'Näme', password: 'pw5', uris: ['https://b.example', 'https://new.example'] });
   let after = await inside(sent);
@@ -203,28 +203,28 @@ console.log('argon2id ok');
       globalThis.fetch = async (_u, o) => {
         if (o.method === 'POST') posted = true;
         else if (posted && !after) throw new TypeError('offline'); // it is saved, and says so
-        return { ok: true, text: async () => JSON.stringify(o.method === 'POST' ? { id: 'n' } : { privateKey: posted ? after : mine }) };
+        return { ok: true, text: async () => JSON.stringify(o.method === 'POST' ? { id: 'n', revisionDate: 'd' } : { privateKey: posted ? after : mine }) };
       };
       const saving = bw.saveCipher(s, v1, null, { name: 'x', uris: [] });
       await (fails ? assert.rejects(saving, fails) : saving);
     }
-    // no answer to the second look: a site waiting for its passkey gets it soon. A login of an organization isn't under this key, so there is none.
+    // no answer to the second look: it says so, and a passkey then doesn't go to the site. A login of an organization isn't under this key, so there is none.
     let looks = 0;
-    globalThis.fetch = async (_u, o) => (o.method === 'POST' || o.method === 'PUT' || !looks++ ? { ok: true, text: async () => JSON.stringify(o.method === 'GET' ? { privateKey: mine } : { id: 'n' }) } : new Promise(() => {}));
+    globalThis.fetch = async (_u, o) => (o.method === 'POST' || o.method === 'PUT' || !looks++ ? { ok: true, text: async () => JSON.stringify(o.method === 'GET' ? { privateKey: mine } : { id: 'n', revisionDate: 'd' }) } : new Promise(() => {}));
     const { setTimeout: wait } = globalThis, waits = [];
     globalThis.setTimeout = (f, ms) => (waits.push(ms), wait(f, ms / 1000));
     try {
-      assert.equal((await bw.saveCipher(s, v1, null, { name: 'x', uris: [], passkey })).id, 'n');
-      looks = 0; // anything else waits longer, then says so
+      await assert.rejects(bw.saveCipher(s, v1, null, { name: 'x', uris: [], passkey }), /The site was not given this passkey/);
+      looks = 0;
       await assert.rejects(bw.saveCipher(s, v1, null, { name: 'x', uris: [] }), /^Error: Saved, but the server did not answer/);
     } finally { globalThis.setTimeout = wait; }
-    assert.deepEqual(waits, [3000, 20e3]);
+    assert.deepEqual(waits, [20e3, 20e3]);
     looks = 0;
     await bw.saveCipher(s, v1, { id: 'o', key: orgKey, uris: [], raw: { id: 'o', organizationId: 'o', login: {} } }, { name: 'x', uris: [] });
     assert.equal(looks, 1);
     // no request but the download of the vault may hang for good
     const limits = {};
-    globalThis.fetch = async (u, o) => { limits[`${o.method} ${new URL(u).pathname.split('/').at(-1)}`] = !!o.signal; return { ok: true, json: async () => ({ access_token: 'new', expires_in: 3600 }), text: async () => JSON.stringify({ id: 'n', privateKey: mine }) }; };
+    globalThis.fetch = async (u, o) => { limits[`${o.method} ${new URL(u).pathname.split('/').at(-1)}`] = !!o.signal; return { ok: true, json: async () => ({ access_token: 'new', expires_in: 3600 }), text: async () => JSON.stringify({ id: 'n', revisionDate: 'd', privateKey: mine }) }; };
     await bw.saveCipher(s, v1, null, { name: 'x', uris: [] });
     await bw.api(s, '/sync');
     await bw.api({ ...s, onTokens: () => {}, tokens: { ...s.tokens, refresh: 'r', expires: 0 } }, '/accounts/profile');
@@ -242,7 +242,7 @@ console.log('argon2id ok');
     }
     // a token that runs out during the checks is renewed before that moment, not after it
     const order = [], short = { ...s, onTokens: () => {}, tokens: { ...s.tokens, refresh: 'r', expires: Date.now() + 90e3 } };
-    globalThis.fetch = async (u, o) => (order.push(`${o.method} ${new URL(u).pathname.split('/').at(-1)}`), { ok: true, json: async () => ({ access_token: s.tokens.access, expires_in: 3600 }), text: async () => JSON.stringify({ id: 'n', privateKey: mine }) });
+    globalThis.fetch = async (u, o) => (order.push(`${o.method} ${new URL(u).pathname.split('/').at(-1)}`), { ok: true, json: async () => ({ access_token: s.tokens.access, expires_in: 3600 }), text: async () => JSON.stringify({ id: 'n', revisionDate: 'd', privateKey: mine }) });
     await bw.saveCipher(short, v1, null, { name: 'x', uris: [] }, () => { order.push('go'); });
     assert.deepEqual(order, ['GET profile', 'POST token', 'go', 'POST ciphers', 'GET profile']);
     // a token answer that was cut off or is something else is not kept
@@ -258,7 +258,8 @@ console.log('argon2id ok');
   privateKey = null; // an account without one can save too
   const answering = globalThis.fetch;
   for (const [post, says] of [[() => { throw new TypeError('Failed to fetch'); }, /may have been saved/], [() => ({ ok: false, status: 502, text: async () => '' }), /may have been saved/],
-    [() => ({ ok: true, text: async () => '' }), /may have been saved/], [() => ({ ok: true, text: async () => '{}' }), /may have been saved/], [() => ({ ok: false, status: 400, text: async () => 'no' }), /^Error: POST .ciphers failed \(400\)/]]) {
+    [() => ({ ok: true, text: async () => '' }), /may have been saved/], [() => ({ ok: true, text: async () => '{}' }), /may have been saved/],
+    [() => ({ ok: true, text: async () => '{"id":"request-1","error":"bad gateway"}' }), /may have been saved/], [() => ({ ok: false, status: 400, text: async () => 'no' }), /^Error: POST .ciphers failed \(400\)/]]) {
     globalThis.fetch = async (u, o) => (o.method === 'POST' ? post() : answering(u, o));
     await assert.rejects(bw.saveCipher(s, key, null, { name: 'x', uris: [] }), says);
   }
@@ -268,7 +269,7 @@ console.log('argon2id ok');
 const jwt = `x.${Buffer.from(JSON.stringify({ sub: 'user' })).toString('base64url')}.x`;
 const oldFetch = globalThis.fetch;
 let savedBody;
-globalThis.fetch = async (_url, options) => (options.body && (savedBody = JSON.parse(options.body)), { ok: true, text: async () => JSON.stringify({ id: 'saved', privateKey: null }) });
+globalThis.fetch = async (_url, options) => (options.body && (savedBody = JSON.parse(options.body)), { ok: true, text: async () => JSON.stringify({ id: 'saved', revisionDate: 'd', privateKey: null }) });
 const rawUnknown = { id: 'raw', revisionDate: '1', type: 1, data: '{"Name":"2.old"}', opaque: 'keep', login: {} };
 await bw.saveCipher({ server: 'https://vault.example', tokens: { access: jwt, expires: Date.now() + 60e3 } }, k,
   { id: 'raw', raw: rawUnknown, key: k, password: 'old', uris: [] },
@@ -396,7 +397,7 @@ assert.deepEqual(bw.forSite(grouped, 'https://shared.example/', (i) => perVaultE
 { // an edited URL keeps the match type of the URL in its place
   const k = crypto.getRandomValues(new Uint8Array(64)), realFetch = globalThis.fetch;
   let body;
-  globalThis.fetch = async (_, o) => (o.body && (body = JSON.parse(o.body)), { ok: true, text: async () => '{"id":"i","privateKey":null}' });
+  globalThis.fetch = async (_, o) => (o.body && (body = JSON.parse(o.body)), { ok: true, text: async () => '{"id":"i","revisionDate":"d","privateKey":null}' });
   const s = { server: 'https://vault.example', tokens: { access: `x.${btoa('{"sub":"u"}')}.y`, expires: Infinity } };
   const old = { id: 'c', key: k, uris: ['https://old.example'], raw: { id: 'c', login: { uris: [{ uri: '2.x', match: 3 }] } } };
   await bw.saveCipher(s, k, old, { name: 'n', uris: ['https://new.example'] }).finally(() => (globalThis.fetch = realFetch));
