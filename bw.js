@@ -108,7 +108,7 @@ async function rsaDecrypt(s, pkcs8) {
 // --- API ----------------------------------------------------------------
 
 async function post(url, body, headers = {}) {
-  const r = await fetch(url, { method: 'POST', headers: { ...CLIENT, ...headers }, body });
+  const r = await fetch(url, { method: 'POST', headers: { ...CLIENT, ...headers }, body, signal: AbortSignal.timeout(30e3) });
   return { ok: r.ok, status: r.status, json: await r.json().catch(() => ({})) };
 }
 
@@ -280,7 +280,8 @@ export async function decryptVault(sync, userKey, prev) {
 
 // item: a decryptVault() entry to edit, or null to create. Starts from the synced (still encrypted) cipher so
 // fields this client doesn't show (custom fields, passkeys, attachments, history) are sent back untouched.
-export async function saveCipher(s, userKey, item, v) {
+// beforeWrite runs when all checks are done, right before the request that saves; it can still stop it by throwing.
+export async function saveCipher(s, userKey, item, v, beforeWrite = () => {}) {
   if (item?.raw?.edit === false) throw new Error('This login is read-only');
   if (item && (!item.raw || typeof item.raw !== 'object' || !item.id)) throw new Error('Login data is incomplete; sync and try again');
   if (!v || !Array.isArray(v.uris)) throw new Error('Login URLs are invalid');
@@ -303,11 +304,12 @@ export async function saveCipher(s, userKey, item, v) {
   c.encryptedFor = JSON.parse(atob(s.tokens.access.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).sub; // user id from the JWT
   if (v2 && !c.organizationId) c.encryptedByKeyId = cose.keyId(userKey); // a server with another key by now refuses it
   if (item) c.lastKnownRevisionDate = c.revisionDate;
-  const write = () => (item ? api(s, `/ciphers/${item.id}`, 'PUT', c) : api(s, '/ciphers', 'POST', c).catch((e) => {
+  const write = () => (item ? api(s, `/ciphers/${item.id}`, 'PUT', c) : api(s, '/ciphers', 'POST', c)).catch((e) => {
     if (/failed \(4\d\d\)/.test(e.message)) throw e; // refused
-    throw new Error(`No proper answer from the server, the login may have been saved. Sync and look before trying again (${e.message})`); // again would make a second one
-  }));
+    throw new Error(`No proper answer from the server, the login may have been saved. Sync and look before trying again (${e.message})`); // a new one would be there twice
+  });
   const send = async () => {
+    await beforeWrite();
     const saved = await write();
     // V2 servers compare encryptedByKeyId. For V1 only looking again shows a key that changed between the check above and the save.
     if (!v2 && privateKey && !c.organizationId) {

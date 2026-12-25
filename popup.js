@@ -20,6 +20,7 @@ let pk, sv;
 let saveCancelled = false;
 let saveTimer;
 let saveSent = false; // the save went out: its window stays until there is an answer to read
+let saveDropped = false; // the offer was withdrawn after that (a newer password was sent): not to be saved again
 
 function h(tag, props = {}, ...kids) {
   const el = document.createElement(tag);
@@ -667,7 +668,7 @@ async function deleteItem(item) {
   });
 }
 
-async function saveItem(a, item, value, authorize = async () => true) {
+async function saveItem(a, item, value, authorize = async () => true, onSend = () => {}) {
   let saved = false;
   if (acct(a.id) !== a || !keys[a.id]) return saved;
   if (item && (!item.raw || item.raw.edit === false)) throw new Error(item?.raw?.edit === false ? 'This login is read-only' : 'Login is no longer available; sync and try again');
@@ -680,7 +681,10 @@ async function saveItem(a, item, value, authorize = async () => true) {
   if (!profile || (profile.privateKey && !await bw.decrypt(profile.privateKey, keys[a.id]).catch(() => null))) throw new Error('This vault has not been downloaded yet; sync and try again');
   let raw;
   try {
-    raw = await bw.saveCipher(sess(a), keys[a.id], item, value); // outside the lock, like syncAccount
+    raw = await bw.saveCipher(sess(a), keys[a.id], item, value, async () => { // outside the lock, like syncAccount
+      if (!await authorize()) throw new Error('Cancelled');
+      onSend();
+    });
   } catch (e) {
     if (/\(409\)|out of date/i.test(e?.message || '')) throw new Error('Login changed elsewhere; sync and try again');
     throw e;
@@ -913,7 +917,10 @@ function closeSave() {
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'session') return;
   const has = (key) => Object.prototype.hasOwnProperty.call(changes, key);
-  if (mode === 'save' && has(`save:${modeKey}`) && changes[`save:${modeKey}`].newValue === undefined && !saveSent) return closeSave();
+  if (mode === 'save' && has(`save:${modeKey}`) && changes[`save:${modeKey}`].newValue === undefined) {
+    if (!saveSent) return closeSave();
+    saveDropped = true;
+  }
   if (mode === 'pk' && has(`pk:${modeKey}`) && changes[`pk:${modeKey}`].newValue === undefined) return answer(CANCEL);
   let other = false; // another window changed a list
   for (const [k, v] of Object.entries(changes)) { // or logged in again with a new key
@@ -1059,7 +1066,7 @@ function saveView() {
   const err = h('p', { className: 'err' });
   const close = closeSave;
   const live = () => sv === offer && !saveCancelled;
-  const valid = () => live() && expires > Date.now();
+  const valid = () => live() && !saveDropped && expires > Date.now();
   // Asks the server first: another window's save may not have reached the list. The other vaults' lists are only as new as their
   // last sync, so a match there asks instead of dropping the login; they are read from the session because one may have been
   // unlocked after this window opened.
@@ -1107,7 +1114,7 @@ function saveView() {
     if (item && (item.username !== choice.username || item.rev !== choice.rev)) throw new Error('This login changed meanwhile; update it by hand');
     // one at a time, so that the second of two tabs offering a login sees it saved
     await withLock('bwlite:offer', async () => !(!item && await isSaved(a)) && saveItem(a, item, item ? { ...item, password }
-      : { name: new URL(origin).hostname, username, password, totp: '', notes: '', uris: [origin] }, async () => live() && (saveSent = true)));
+      : { name: new URL(origin).hostname, username, password, totp: '', notes: '', uris: [origin] }, async () => live(), () => { saveSent = true; }));
     close();
   };
   const never = kind === 'add' && h('button', {

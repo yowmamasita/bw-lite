@@ -224,10 +224,17 @@ console.log('argon2id ok');
     assert.equal(looks, 1);
     // no request but the download of the vault may hang for good
     const limits = {};
-    globalThis.fetch = async (u, o) => { limits[`${o.method} ${new URL(u).pathname.split('/').at(-1)}`] = !!o.signal; return { ok: true, text: async () => JSON.stringify({ id: 'n', privateKey: mine }) }; };
+    globalThis.fetch = async (u, o) => { limits[`${o.method} ${new URL(u).pathname.split('/').at(-1)}`] = !!o.signal; return { ok: true, json: async () => ({ access_token: 'new', expires_in: 3600 }), text: async () => JSON.stringify({ id: 'n', privateKey: mine }) }; };
     await bw.saveCipher(s, v1, null, { name: 'x', uris: [] });
     await bw.api(s, '/sync');
-    assert.deepEqual(limits, { 'GET profile': true, 'POST ciphers': true, 'GET sync': false });
+    await bw.api({ ...s, onTokens: () => {}, tokens: { ...s.tokens, refresh: 'r', expires: 0 } }, '/accounts/profile');
+    assert.deepEqual(limits, { 'GET profile': true, 'POST ciphers': true, 'GET sync': false, 'POST token': true });
+    // the last moment to stop a save is after the checks; an edit without an answer says it may be there too
+    const mineItem = { id: 'e', key: v1, uris: [], raw: { id: 'e', login: {} } }, calls = [];
+    globalThis.fetch = async (_u, o) => { calls.push(o.method); if (o.method !== 'GET') throw new Error('timed out'); return { ok: true, text: async () => JSON.stringify({ privateKey: mine }) }; };
+    await assert.rejects(bw.saveCipher(s, v1, mineItem, { name: 'x', uris: [] }, () => { calls.push('go'); throw new Error('Cancelled'); }), /Cancelled/);
+    await assert.rejects(bw.saveCipher(s, v1, mineItem, { name: 'x', uris: [] }), /may have been saved/);
+    assert.deepEqual(calls, ['GET', 'go', 'GET', 'PUT']);
     globalThis.fetch = fetchNow;
   }
   // a new login whose answer is lost may be there already; one that was refused is not

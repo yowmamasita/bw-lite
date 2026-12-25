@@ -861,8 +861,26 @@ test('an offer whose save is on its way stays until the answer, and a vault that
     await sleep(4200);
     release();
     await shows(w, 'may have been saved');
+    Object.assign(server, { delay: null, fail: null });
+    await button(w, 'Save'); // withdrawn meanwhile, so not again
+    await gone(w);
+    assert.equal(server.log.slice(before).filter((l) => l === 'POST /api/ciphers').length, 1);
   } finally { release(); Object.assign(server, { delay: null, fail: null }); }
-  await w.close(); await p.close();
+  await p.close();
+  // withdrawn before it went out: the checks were still running
+  const r = await offer('withdrawn'), v = await reviewSave(r);
+  let go;
+  const checking = new Promise((x) => (go = x)), from = server.log.length;
+  try {
+    server.delay = (path) => path === '/api/accounts/profile' && checking;
+    await button(v, 'Save');
+    await until('the check', () => server.log.slice(from).includes('GET /api/accounts/profile'));
+    await any.eval(async () => chrome.storage.session.remove(Object.keys(await chrome.storage.session.get(null)).filter((k) => k.startsWith('save:'))));
+    await gone(v);
+  } finally { go(); server.delay = null; }
+  await sleep(300);
+  assert.ok(!server.log.slice(from).includes('POST /api/ciphers'));
+  await r.close();
 
   const q = await offer('unloaded');
   const { accounts } = await storage(any, 'local'), id = accounts.find((a) => a.email === work.email).id;
