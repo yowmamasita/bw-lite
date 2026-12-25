@@ -27,7 +27,7 @@ async function build() {
   const neverSave = Array.isArray(stored.neverSave) ? stored.neverSave.filter((h) => typeof h === 'string') : [];
   const s = await session.get(accounts.flatMap((a) => [`${a.id}:key`, `${a.id}:list`]));
   const validSessionKey = (key) => {
-    try { return typeof key === 'string' && bw.unb64(key).length === 64; } catch { return false; }
+    try { return typeof key === 'string' && bw.isKey(bw.unb64(key)); } catch { return false; }
   };
   const items = [];
   let open = 0;
@@ -52,7 +52,7 @@ async function build() {
           const { [`${a.id}:index4`]: index } = await local.get(`${a.id}:index4`);
           if (!index) return null;
           const persistKey = bw.unb64(latest.persistKey);
-          if (persistKey.length !== 64) throw new Error('bad persisted vault key');
+          if (!bw.isKey(persistKey)) throw new Error('bad persisted vault key');
           const text = td.decode(await bw.decrypt(index, persistKey));
           parsed = JSON.parse(text);
           if (!Array.isArray(parsed)) throw new Error('cached list is not an array');

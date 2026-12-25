@@ -9,6 +9,7 @@ import { dirname, join } from 'node:path';
 import vm from 'node:vm';
 import * as bw from './bw.js';
 import { argon2id, blake2b } from './argon2.js';
+import * as cose from './cose.js';
 import { mutateAccounts, withStateLock } from './coord.js';
 import { fillTab } from './autofill.js';
 import { chrome as submitChrome, firefox as submitFirefox } from './store.mjs';
@@ -41,7 +42,7 @@ if (process.argv.includes('--package')) {
     assert.equal('service_worker' in b, dir === 'dist/bw-lite', 'Firefox has no service worker');
     for (const path of [m.action.default_popup, 'background.js', 'LICENSE', ...Object.values(m.icons), ...Object.values(m.action.default_icon),
       ...m.content_scripts.flatMap((c) => c.js)]) await visit(path);
-    assert.ok(seen.has('argon2.js') && seen.has('popup.js'), 'imports are followed');
+    assert.ok(seen.has('argon2.js') && seen.has('cose.js') && seen.has('popup.js'), 'imports are followed');
   }
   console.log('packages ok');
   process.exit(0);
@@ -92,6 +93,101 @@ for (const bad of [{ iterations: 0 }, { memory: 31 }, { parallelism: 0 }, { iter
   await assert.rejects(argon2id(new Uint8Array(8), new Uint8Array(32), { iterations: 1, memory: 64, parallelism: 4, ...bad }), /Bad Argon2 settings/);
 }
 console.log('argon2id ok');
+{ // V2 encryption, from the bottom up
+  const hex = (b) => Buffer.from(b).toString('hex'), bytes = (h) => Uint8Array.from(Buffer.from(h, 'hex')), te = new TextEncoder();
+  for (const [k, aad, ct] of [ // https://c2sp.org/XAES-256-GCM#test-vectors
+    ['01', '', 'ce546ef63c9cc60765923609b33a9a1974e96e52daf2fcf7075e2271'],
+    ['03', 'c2sp.org/XAES-256-GCM', '986ec1832593df5443a179437fd083bf3fdb41abd740a21f71eb769d'],
+  ]) {
+    const [key, iv] = await cose.xaes(bytes(k.repeat(32)), te.encode('ABCDEFGHIJKLMNOPQRSTUVWX'), 'encrypt');
+    assert.equal(hex(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: te.encode(aad) }, key, te.encode('XAES-256-GCM'))), ct);
+  }
+  // RFC 8949, appendix A
+  for (const [h, v] of [['00', 0], ['17', 23], ['1818', 24], ['1903e8', 1000], ['1a000f4240', 1e6], ['1b000000e8d4a51000', 1e12], ['20', -1], ['3903e7', -1000], ['f4', false], ['f5', true], ['f6', null],
+    ['40', new Uint8Array()], ['4401020304', bytes('01020304')], ['6449455446', 'IETF'], ['62c3bc', 'ü'], ['80', []], ['8301820203820405', [1, [2, 3], [4, 5]]], ['a201020304', new Map([[1, 2], [3, 4]])]]) {
+    assert.deepEqual(cose.decode(bytes(h)), v);
+    assert.equal(hex(cose.encode(v)), h);
+  }
+  // not finished, too long, not the shortest form, open-ended, tag, float, undefined, a key twice, bad UTF-8, a huge list
+  for (const h of ['', '18', '8201', '0000', '1801', '1b0000000000000001', '1bffffffffffffffff', '9fff', 'c001', 'f93c00', 'f7', 'a201010102', '61ff', '9affffffff', '5affffffff']) assert.throws(() => cose.decode(bytes(h)), undefined, h);
+
+  // An account as the official web vault 2026.11.5 made it, with a login that it and BW Lite both edited
+  const official = JSON.parse(await readFile(new URL('testdata/v2-account.json', import.meta.url), 'utf8')), { email, password, kdf } = official;
+  await assert.rejects(bw.unlock('wrong', email, kdf, official.protectedKey), /Wrong master password/);
+  const key = await bw.unlock(password, email, kdf, official.protectedKey);
+  assert.ok(bw.isKey(key) && key.length > 64);
+  assert.ok(![new Uint8Array(65), new Uint8Array(63), new Uint8Array(0), key.slice(1), null, 'x'].some(bw.isKey), 'nothing else is a key');
+  const open = (ciphers, profile = { privateKey: official.privateKey }, k = key) => bw.decryptVault({ profile, ciphers }, k);
+  const [login] = await open([official.cipher]);
+  assert.deepEqual([login.name, login.username, login.password, login.totp, login.notes, login.uris, login.passkeys.length, login.passkeys[0].counter, login.passkeys[0].discoverable],
+    ['Again BW Lite', 'ben', 'pw4', 'JBSWY3DPEHPK3PXP', 'nöte', ['https://example.com', 'https://b.example'], 1, '0', 'true']);
+  const inside = async (c) => { const d = JSON.parse(c.data); return cose.openItem(bw.unb64(d.envelope), await bw.decrypt(d.wrapped_cek, await bw.decrypt(c.key, key))); };
+  const envelope = bw.unb64(JSON.parse(official.cipher.data).envelope), before = await inside(official.cipher);
+  assert.deepEqual(cose.encode(cose.decode(envelope)), envelope, 'written the same way');
+
+  const s = { server: 'https://vault.example', tokens: { access: `x.${Buffer.from('{"sub":"user"}').toString('base64url')}.x`, expires: Date.now() + 60e3 } }, realFetch = globalThis.fetch;
+  let sent, privateKey = official.privateKey;
+  globalThis.fetch = async (_u, o) => (assert.equal(o.headers['Bitwarden-Client-Version'], '2026.10.1', 'V2 needs it, and from 2026.11.1 on logins may come with parts left out'),
+    o.body && (sent = JSON.parse(o.body)), { ok: true, text: async () => JSON.stringify({ privateKey }) });
+  // an edit keeps everything this extension doesn't show
+  await bw.saveCipher(s, key, login, { ...login, name: 'Näme', password: 'pw5', uris: ['https://b.example', 'https://new.example'] });
+  let after = await inside(sent);
+  assert.deepEqual([after.get('name'), after.get('typeData').get('password'), after.get('passwordHistory')[0].get('password'), after.get('passwordHistory').length], ['Näme', 'pw5', 'pw4', before.get('passwordHistory').length + 1]);
+  assert.ok(before.get('fields').length && before.get('typeData').get('fido2Credentials').length);
+  assert.deepEqual([after.get('fields'), after.get('typeData').get('fido2Credentials'), after.get('typeData').get('httpAuthenticationEnabled')],
+    [before.get('fields'), before.get('typeData').get('fido2Credentials'), before.get('typeData').get('httpAuthenticationEnabled')]);
+  assert.deepEqual([sent.key, sent.name, sent.login, sent.encryptedByKeyId], [official.cipher.key, null, null, cose.keyId(key)]);
+  assert.ok(!JSON.stringify(sent).includes('pw5'));
+  assert.notEqual(JSON.parse(sent.data).wrapped_cek, JSON.parse(official.cipher.data).wrapped_cek, 'a new key for every save');
+  // a new one, with a passkey
+  const passkey = { ...login.passkeys[0], counter: '7', discoverable: 'false', creationDate: '2026-12-25T00:00:00.000Z' };
+  await bw.saveCipher(s, key, null, { name: 'New', username: '', password: 'x', totp: '', notes: '', uris: [], passkey });
+  after = (await inside(sent)).get('typeData');
+  assert.deepEqual([after.get('username'), after.get('uris'), after.get('fido2Credentials')[0].get('counter'), after.get('fido2Credentials')[0].get('discoverable'), sent.login], [null, [], 7, false, null]);
+  const { creationDate, ...plain } = passkey;
+  assert.deepEqual((await open([{ ...sent, id: 'n', revisionDate: '1' }]))[0].passkeys, [plain]);
+
+  // logins of organizations, and older ones, are still encrypted field by field
+  const orgKey = crypto.getRandomValues(new Uint8Array(64));
+  const spki = nodeCrypto.createPublicKey({ key: Buffer.from(await bw.decrypt(official.privateKey, key)), format: 'der', type: 'pkcs8' });
+  const wrapped = `4.${nodeCrypto.publicEncrypt({ key: spki, oaepHash: 'sha1' }, orgKey).toString('base64')}`;
+  const field = async (id, organizationId, k) => ({ id, type: 1, revisionDate: '1', organizationId, name: await bw.encrypt(id, k), login: { password: await bw.encrypt('p', k), uris: [] } });
+  const mixed = [await field('org', 'o', orgKey), await field('old', null, key), await field('sealed for another', 'pq', orgKey), official.cipher];
+  const warn = console.warn; console.warn = () => {};
+  const list = await open(mixed, { privateKey: official.privateKey, organizations: [{ id: 'o', key: wrapped }, { id: 'pq', key: 'AAAA' }] });
+  assert.deepEqual(list.map((i) => i.name), ['Again BW Lite', 'old', 'org']);
+  for (const i of list.slice(1)) {
+    await bw.saveCipher(s, key, i, { ...i, password: 'p2' });
+    assert.ok(!sent.data && sent.login.password.startsWith(i.name === 'org' ? '2.' : '7.'), 'and stay that way');
+    assert.equal(sent.encryptedByKeyId, i.name === 'org' ? undefined : cose.keyId(key));
+    assert.equal((await open([sent], { privateKey: official.privateKey, organizations: [{ id: 'o', key: wrapped }] }))[0].password, 'p2');
+  }
+
+  // the wrong key, a changed byte, or something else in its place opens nothing
+  const other = await (async () => { const m = cose.decode(key.slice(0, -key.at(-1))); m.set(-1, crypto.getRandomValues(new Uint8Array(32))); const b = cose.encode(m); return new Uint8Array([...b, 1]); })();
+  assert.ok(bw.isKey(other));
+  const text = await bw.encrypt('täxt', key), flipped = bw.unb64(text.slice(2));
+  assert.equal(new TextDecoder().decode(await bw.decrypt(text, key)), 'täxt');
+  for (const n of [0, 31, 32, 33, 5000]) assert.equal((await bw.decrypt(await bw.encrypt('x'.repeat(n), key), key)).length, n);
+  flipped[flipped.length - 1] ^= 1;
+  await assert.rejects(bw.decrypt(text, other));
+  await assert.rejects(bw.decrypt(`7.${bw.b64(flipped)}`, key));
+  for (const at of [10, 40]) { const b = bw.unb64(text.slice(2)); b[at] ^= 1; await assert.rejects(bw.decrypt(`7.${bw.b64(b)}`, key), undefined, 'the header is covered too'); }
+  await assert.rejects(cose.openItem(bw.unb64(text.slice(2)), key), /Not a vault item/);
+  await assert.rejects(bw.decrypt(text, orgKey), /upgraded in another app/);
+  await assert.rejects(bw.encrypt(new Uint8Array(64), key), /Only text/);
+  assert.deepEqual(await open([{ ...official.cipher, data: official.cipher.data.replace('"format_version":1', '"format_version":2') }]), [], 'a newer form is left out');
+  console.warn = warn;
+
+  // a key from before an upgrade, or the other way round, writes nothing
+  sent = null;
+  await assert.rejects(bw.saveCipher(s, orgKey, null, { name: 'x', uris: [] }), /upgraded in another app/);
+  privateKey = '2.a|b|c';
+  await assert.rejects(bw.saveCipher(s, key, null, { name: 'x', uris: [] }), /Log in again/);
+  assert.equal(sent, null);
+  globalThis.fetch = realFetch;
+  console.log('V2 encryption ok');
+}
 const jwt = `x.${Buffer.from(JSON.stringify({ sub: 'user' })).toString('base64url')}.x`;
 const oldFetch = globalThis.fetch;
 let savedBody;
@@ -152,7 +248,7 @@ await bw.saveCipher({ server: 'https://vault.example', tokens: { access: jwt, ex
     assert.equal((await bw.prelogin('https://vault.example', 'a@b.C')).salt, undefined, 'the email in another case, as the official apps read it');
   }
   globalThis.fetch = async (u) => (String(u).includes('prelogin') ? answer(200, { kdf: 0, kdfIterations: 5000 }) : answer(400, { ErrorModel: { Message: 'Please update your app to continue using Bitwarden' } }));
-  await assert.rejects(bw.login('https://vault.example', 'a@b.c', 'pw', 'd'), /new encryption \(V2\)/, 'updating BW Lite would not help');
+  await assert.rejects(bw.login('https://vault.example', 'a@b.c', 'pw', 'd'), /newer version of BW Lite/, 'which is all that helps');
 }
 globalThis.fetch = oldFetch;
 assert.equal(savedBody.opaque, 'keep', 'unknown cipher fields survive an edit');
@@ -1201,7 +1297,7 @@ assert.equal(vault.length, 1);
 assert.deepEqual([vault[0].name, vault[0].username, vault[0].password, vault[0].uris], ['Example', 'ben', 'pw1', ['https://example.com']]);
 // add a custom field the extension doesn't show, to make sure edits keep it
 const raw = vault[0].raw;
-await bw.api(s, `/ciphers/${raw.id}`, 'PUT', { ...raw, encryptedFor: me, attachments: undefined, fields: [{ type: 0, name: await bw.encrypt('pin', r.userKey), value: await bw.encrypt('1234', r.userKey) }] });
+await bw.api(s, `/ciphers/${raw.id}`, 'PUT', { ...raw, data: undefined, encryptedFor: me, attachments: undefined, fields: [{ type: 0, name: await bw.encrypt('pin', r.userKey), value: await bw.encrypt('1234', r.userKey) }] });
 vault = await bw.decryptVault(await bw.api(s, '/sync'), r.userKey);
 await bw.saveCipher(s, r.userKey, vault[0], { ...vault[0], password: 'pw2', uris: ['https://example.com', 'https://login.example.org'] });
 const sync = await bw.api(s, '/sync');
@@ -1248,19 +1344,24 @@ console.log('per-item cipher key ok');
 // Organization item
 const orgKey = crypto.getRandomValues(new Uint8Array(64));
 const wrapped = '4.' + bw.b64(await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, reg.publicKey, orgKey));
-const org = await bw.api(s, '/organizations', 'POST', { name: 'Org', billingEmail: email, key: wrapped, collectionName: await bw.encrypt('Default', orgKey), planType: 0 });
+const org = await bw.api(s, '/organizations', 'POST', { name: 'Org', billingEmail: email, key: wrapped, collectionName: await bw.encrypt('Default', orgKey), planType: 0,
+  keys: { publicKey: bw.b64(new Uint8Array(await crypto.subtle.exportKey('spki', reg.publicKey))), encryptedPrivateKey: await bw.encrypt('unused', orgKey) } })
+  .catch((e) => { if (!/not self hosted/.test(e.message)) throw e; }); // Bitwarden's own server wants a licence for one
+let shared = keyed;
+if (org) {
 const cols = await bw.api(s, `/organizations/${org.id}/collections`);
 await bw.api(s, '/ciphers/create', 'POST', {
   cipher: { type: 1, encryptedFor: me, organizationId: org.id, name: await bw.encrypt('Shared', orgKey), login: { password: await bw.encrypt('orgpw', orgKey) } },
   collectionIds: [cols.data[0].id],
 });
 vault = await bw.decryptVault(await bw.api(s, '/sync'), r.userKey);
-let shared = vault.find((i) => i.name === 'Shared');
+shared = vault.find((i) => i.name === 'Shared');
 assert.equal(shared.password, 'orgpw');
 await bw.saveCipher(s, r.userKey, shared, { ...shared, password: 'orgpw2' });
 shared = (await bw.decryptVault(await bw.api(s, '/sync'), r.userKey)).find((i) => i.name === 'Shared');
 assert.equal(shared.password, 'orgpw2');
 console.log('organization item read + edit ok');
+}
 
 // Delete moves to the trash
 await bw.deleteCipher(s, shared.id);
@@ -1282,3 +1383,32 @@ const email2 = `argon-${run}@example.com`;
 const reg2 = await register(email2, { kdf: 1, kdfIterations: 3, kdfMemory: 64, kdfParallelism: 4 });
 assert.deepEqual((await bw.login(SERVER, email2, PASSWORD, deviceId)).userKey, reg2.userKey);
 console.log('argon2id login ok');
+
+v2: { // the same on V2 encryption, with the account the official web vault made
+  const { email: mail, password, register } = JSON.parse(await readFile(new URL('testdata/v2-account.json', import.meta.url), 'utf8')), json = { method: 'POST', headers: { 'Content-Type': 'application/json' } };
+  const token = await (await fetch(`${SERVER}/identity/accounts/register/send-verification-email`, { ...json, body: JSON.stringify({ email: mail, name: 'test' }) })).text();
+  const made = await fetch(`${SERVER}/identity/accounts/register/finish`, { ...json, body: JSON.stringify({ ...register, emailVerificationToken: token.replace(/^"|"$/g, '') }) });
+  if (!made.ok) assert.match(await made.text(), /already|Invalid email verification/, 'made in an earlier run at most');
+  const v = await bw.login(SERVER, mail, password, crypto.randomUUID()), w = { server: SERVER, tokens: v.tokens };
+  assert.ok(v.userKey.length > 64);
+  if (!(await bw.api(w, '/accounts/profile')).privateKey) { console.log('V2 encryption: this server does not have it'); break v2; } // Vaultwarden before 1.38
+  const list = async () => { const y = await bw.api(w, '/sync'); return bw.decryptVault(y, v.userKey); };
+  for (const x of await list()) await bw.deleteCipher(w, x.id);
+  await bw.saveCipher(w, v.userKey, null, { name: 'Sealed', username: 'u', password: 'p1', notes: 'n', uris: ['https://example.com'], passkey: created.passkey });
+  let [i] = await list();
+  assert.ok(i.raw.data.includes('format_version') && !i.raw.login);
+  const saved = await bw.saveCipher(w, v.userKey, i, { ...i, password: 'p2' });
+  assert.equal((await bw.decryptVault({ profile: {}, ciphers: [saved] }, v.userKey))[0].password, 'p2', 'the answer has it too');
+  await assert.rejects(bw.saveCipher(w, v.userKey, { ...i, raw: { ...i.raw, revisionDate: '2020-01-01T00:00:00.000000Z' } }, { ...i, password: 'clobber' }), /out of date/i);
+  [i] = await list();
+  const { creationDate, ...passkey } = created.passkey;
+  assert.deepEqual([i.name, i.username, i.password, i.notes, i.uris, i.passkeys], ['Sealed', 'u', 'p2', 'n', ['https://example.com'], [{ ...passkey, userDisplayName: passkey.userDisplayName || '' }]]);
+  // field by field, as one from before an upgrade
+  await bw.api(w, '/ciphers', 'POST', { type: 1, encryptedFor: (await bw.api(w, '/accounts/profile')).id, name: await bw.encrypt('Old', v.userKey), login: { password: await bw.encrypt('o1', v.userKey) } });
+  const old = (await list()).find((x) => x.name === 'Old');
+  await bw.saveCipher(w, v.userKey, old, { ...old, password: 'o2' });
+  assert.equal((await list()).find((x) => x.name === 'Old').password, 'o2');
+  for (const x of await list()) await bw.deleteCipher(w, x.id);
+  assert.equal((await list()).length, 0);
+  console.log('V2 encryption: log in, create, edit, passkey, older login ok');
+}

@@ -40,7 +40,7 @@ const validList = (items) => Array.isArray(items) && items.every((i) => i && typ
 const keyBytes = (encoded) => {
   try {
     const key = typeof encoded === 'string' ? bw.unb64(encoded) : null;
-    return key?.length === 64 ? key : null;
+    return bw.isKey(key) ? key : null;
   } catch { return null; }
 };
 const validAccount = (a) => {
