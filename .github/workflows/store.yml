@@ -49,7 +49,7 @@ jobs:
           v=${TAG#v}
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body --jq .body | node -e '
             const fs = require("fs"), notes = fs.readFileSync(0, "utf8").split("\n").slice(1).join("\n").trim(); // first line is the title
-            const approval_notes = "No build step: the source archive is the repository at this tag. Since 0.4.2 there is no third-party code: argon2.js is our own Argon2id: it assembles one small WebAssembly function from the commented opcodes in that file, checked against Node\u2019s native Argon2 in test.mjs. (Up to 0.4.1: vendor/argon2.umd.min.js from the hash-wasm 4.12.0 npm package, unmodified.) vendor/public_suffix_list.js is data, generated from the included vendor/public_suffix_list.dat by vendor/psl.sh. Tests: node test.mjs.";
+            const approval_notes = "No build step: the source archive is the repository at this tag. Since 0.4.2 there is no third-party code: argon2.js is our own Argon2id: it assembles one small WebAssembly function from the commented opcodes in that file, checked against Node\u2019s native Argon2 in test.mjs. cose.js, also our own, reads and writes Bitwarden\u2019s V2 encryption format with the browser\u2019s WebCrypto, checked against published test vectors. (Up to 0.4.1: vendor/argon2.umd.min.js from the hash-wasm 4.12.0 npm package, unmodified.) vendor/public_suffix_list.js is data, generated from the included vendor/public_suffix_list.dat by vendor/psl.sh. Tests: node test.mjs.";
             fs.writeFileSync("amo.json", JSON.stringify({ version: { release_notes: { "en-US": notes }, approval_notes } }));'
           node store.mjs firefox "dist/bw-lite-$v-firefox.zip" "dist/bw-lite-$v-source.zip" amo.json
       - name: Submit to the Chrome Web Store
