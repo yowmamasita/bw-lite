@@ -37,7 +37,7 @@ if (!globalThis.bwliteFill) {
   // nobody can tell, unless it was unmasked already when it sent it and is still called or marked as a password.
   const left = new WeakMap(), changed = new WeakSet(); // field that sent a password -> how the user left it
   const note = (i, v = i.value) => left.set(i, { v, shown: i.type === 'text' });
-  const moved = (i) => left.has(i) && left.get(i).v !== i.value && !(left.get(i).shown && /passw|pwd|current-password/i.test(`${i.name} ${i.id} ${kind(i)}`));
+  const moved = (i) => left.has(i) && left.get(i).v !== i.value && !(left.get(i).shown && (/passw|pwd/i.test(`${i.name} ${i.id}`) || /current-password/i.test(kind(i))));
   const unclear = (i) => i.type === 'text' && (changed.has(i) || moved(i));
   addEventListener('beforeinput', (e) => { const i = e.composedPath()[0]; if (e.isTrusted && i.type === 'text' && moved(i)) changed.add(i); }, true);
   addEventListener('input', (e) => { const i = e.composedPath()[0]; if (e.isTrusted && left.has(i)) (note(i), i.type === 'password' && changed.delete(i)); }, true);

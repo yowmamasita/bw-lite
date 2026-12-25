@@ -194,6 +194,7 @@ const PAGES = {
   '/redraw': `<div id=app><input id=user name=username><input id=pw type=password name=password><button type=button id=go onclick="const n=pw.cloneNode();n.value=pw.value;n.disabled=true;pw.replaceWith(n);setTimeout(()=>location.assign('/welcome'),100)">Sign in</button></div>`,
   '/hides': `<div id=app><input id=user name=username><input id=pw type=password name=password><button type=button id=go onclick="pw.type='hidden';setTimeout(()=>location.assign('/welcome'),100)">Sign in</button></div>`,
   '/kennwort': `<input id=user name=username><input id=secret type=password name=kennwort autocomplete=current-password><button id=show onclick="secret.type='text'">Show</button><button id=go onclick="window.n?history.pushState(0,'','/home'):(window.n=1);secret.value=''">Sign in</button>`,
+  '/kennwortnew': `<input id=user name=username><input id=secret type=password name=kennwort autocomplete=new-password><button id=show onclick="secret.type='text'">Show</button><button id=go onclick="window.n?history.pushState(0,'','/home'):(window.n=1);secret.value=''">Sign in</button>`,
   '/kennwortcode': `<input id=user name=username><input id=secret type=password name=kennwort autocomplete=current-password><button id=show onclick="secret.type='text'">Show</button><button id=go onclick="window.n?history.pushState(0,'','/home'):(window.n=1);secret.value='';secret.autocomplete='one-time-code'">Sign in</button>`,
   '/shownrename': `<input id=user name=username><input id=secret name=password type=password><button id=show onclick="secret.type='text'">Show</button><button id=go onclick="secret.name='code';secret.value='';this.id='verify'">Next</button>`,
   '/saveout': `<form method=post action=/welcome><input id=old type=password name=current_password><input id=pw type=password name=new_password minlength=8 required><button id=go>Save</button><button type=button id=out onclick="this.form.submit()">Save and sign out</button></form>`,
@@ -1333,7 +1334,7 @@ for (const [page, mail] of [['/mfaemail', '#mail'], ['/verifyemail', '#verificat
   await p.close();
 });
 
-for (const [page, offered] of [['/kennwort', true], ['/kennwortcode', false]]) test(`a second try in a shown field marked as the password ${offered ? 'is offered' : 'is not, once it is marked for a code'}`, async () => {
+for (const [page, offered] of [['/kennwort', true], ['/kennwortcode', false], ['/kennwortnew', false]]) test(`a second try in a shown field is offered only where it is marked as the current password: ${page}`, async () => {
   const s = await popupTab(), p = await visit(url('step', page));
   await p.click('#user'); await p.type('marked');
   await p.click('#secret'); await p.type('pw-bad');
