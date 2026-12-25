@@ -191,6 +191,7 @@ const PAGES = {
   '/workspacesapp': `<input id=user name=username><input id=pw type=password name=password><button type=button id=go onclick="space.hidden=false">Sign in</button><a id=space href=/plain hidden>Acme</a>`,
   '/forgot': `<form method=post action=/welcome><input id=user name=username><input id=pw type=password name=password><button type=button id=show onclick="pw.type=pw.type==='text'?'password':'text'">Show</button><a id=forgot href=/plain>Forgot password?</a><button id=go>Sign in</button></form>`,
   '/forgotswap': `<form method=post action=/welcome><input id=user name=username><input id=pw type=password name=password><button type=button id=show onclick="const n=pw.cloneNode();n.type=pw.type==='text'?'password':'text';n.value=pw.value;pw.replaceWith(n)">Show</button><a id=forgot href=/plain>Forgot password?</a><button id=go>Sign in</button></form>`,
+  '/redraw': `<div id=app><input id=user name=username><input id=pw type=password name=password><button type=button id=go onclick="const n=pw.cloneNode();n.value=pw.value;n.disabled=true;pw.replaceWith(n);setTimeout(()=>location.assign('/welcome'),100)">Sign in</button></div>`,
   '/shownrename': `<input id=user name=username><input id=secret name=password type=password><button id=show onclick="secret.type='text'">Show</button><button id=go onclick="secret.name='code';secret.value='';this.id='verify'">Next</button>`,
   '/saveout': `<form method=post action=/welcome><input id=old type=password name=current_password><input id=pw type=password name=new_password minlength=8 required><button id=go>Save</button><button type=button id=out onclick="this.form.submit()">Save and sign out</button></form>`,
   '/step2help': `<form method=post action=/welcome><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><a id=help href=/plain target=_blank>Need help?</a><button id=go>Sign in</button></form>`,
@@ -505,7 +506,7 @@ test('add a second vault with two-step login', async () => {
   await shows(p, 'Authenticator code');
   await form(p, { 'Authenticator code': '000000' });
   await button(p, 'Log in');
-  await sleep(150);
+  await until('the refusal', () => p.eval(() => [...document.querySelectorAll('button')].some((x) => x.textContent === 'Log in' && !x.disabled)));
   await form(p, { 'Authenticator code': ' 123456 ' });
   await button(p, 'Log in');
   await shows(p, '70 logins, first 50 shown');
@@ -1428,6 +1429,14 @@ for (const page of ['/forgot', '/forgotswap']) for (const clicks of [1, 2]) test
     await p.close();
   }
   await s.close();
+});
+
+test('a sign-in button that redraws the password field is a submission', async () => {
+  const p = await visit(url('step', '/redraw'));
+  await submitLogin(p, 'redrawn', 'pw-redrawn');
+  await waitAt(p, '/welcome');
+  await bar(p);
+  await p.close();
 });
 
 test('a login outside a form beside a newsletter form', async () => {

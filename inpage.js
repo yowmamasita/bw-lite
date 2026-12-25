@@ -186,13 +186,13 @@ if (!globalThis.bwliteFill) {
     const username = user && !(isCode(user) && (pws.length ? /^\d+$/.test(user.value) : !user.value.includes('@'))) ? user.value.trim() : '';
     // no password yet: the username step of a two-step login, remembered for the password step
     const news = (pws.length || username) && send({ username, password: pws.at(-1)?.value || '', guess, unsure, old: pws.length > 1 ? pws[0].value : undefined });
-    // A click that changed a password field's type, or put another with the same text in its place, was on Show or Hide: nothing was sent.
+    // A click that changed a password field's type, or put one of another type with the same text in its place, was on Show or Hide: nothing was sent.
     if (!news || !button || !pws.length) return;
     const was = pws.map((i) => [i, i.type, i.value]);
     look = () => {
       look = null;
       const inputs = [...document.querySelectorAll('input')];
-      if (!was.some(([i, type, v]) => (i.isConnected ? i.type !== type && i.value === v : inputs.some((x) => x.value === v)))) return;
+      if (!was.some(([i, type, v]) => (i.isConnected ? i.type !== type && i.value === v : inputs.some((x) => x.value === v && x.type !== type)))) return; // the same type again is a page redrawing itself
       last = ''; // the same again is the submission
       chrome.runtime.sendMessage({ bwliteSubmit: { username: '', password: '', onlyShown: true } }).catch(() => {});
     };

@@ -502,7 +502,8 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
   'the save offer opens from another page of the same site');
 { // offers go nowhere once they are old or the tab is on another site, and are dropped either way
   const submit = () => sendRuntime({ bwliteSubmit: { username: 'gone', password: 'pw' } }, { tab: { id: 11 }, url: 'https://two.example/login' });
-  const loaded = (url) => tabUpdates[0](11, { status: 'complete' }, { id: 11, url, status: 'complete' });
+  const get = chrome.tabs.get;
+  const loaded = (url) => { const at = { id: 11, url, status: 'complete' }; chrome.tabs.get = async () => at; return tabUpdates[0](11, { status: 'complete' }, at); };
   const n = sentTabs.length;
   await submit();
   await loaded('https://elsewhere.example/');
@@ -511,6 +512,7 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
   await loaded('https://two.example/home');
   assert.equal(sentTabs.length, n);
   assert.equal(sessionStore.data.get('pending:11').offer, undefined);
+  chrome.tabs.get = get;
 }
 { // "Never lock" after a browser restart: reading the vault from disk changes storage, which must not drop the offer
   const key = new Uint8Array(64).fill(5);
@@ -581,6 +583,7 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
     ['shown, finished and sent', [A], [send('alice', 'ha'), shown, send('alice', 'half')], update('A', 'half')],
     ['sent, then shown while the page loads', [A], [send('alice', 'x'), send('alice', 'x'), shown], update('A', 'x')],
     ['shown, hidden, then sent', [A], [send('alice', 'x'), shown, send('alice', 'x'), shown, send('alice', 'x')], update('A', 'x')],
+    ['shown, then someone else signs in', [A, B], [send('alice', 'x'), shown, next, send('', 'y')], none],
     ['shown and hidden', [A], [send('alice', 'x'), shown, send('alice', 'x'), shown], none],
     ['two steps, shown, then sent', [A], [send('alice', ''), next, send('', 'x'), shown, send('', 'x')], update('A', 'x')],
     ['two steps, shown, the page moves on its own, then sent', [A], [send('alice', ''), next, send('', 'x'), shown, next, send('', 'x')], update('A', 'x')],
@@ -671,6 +674,17 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
   assert.equal(sessionStore.data.get('pending:13').username, 'alice', 'a newer sign-in is not replaced by the old offer');
   await moved();
   assert.deepEqual(offers(), []);
+  // a page of another site on the way: both have loaded by the time the submission is stored
+  await fresh([A]);
+  {
+    const get = chrome.tabs.get, home = { id: 13, url: 'https://two.example/home', status: 'complete' };
+    chrome.tabs.get = async () => home;
+    const sending = sendRuntime({ bwliteSubmit: { ...send('alice', 'relayed'), href: 'https://two.example/login' } }, { ...tab, url: 'https://two.example/login' });
+    await Promise.all([sending, tabUpdates[0](13, { status: 'complete' }, { id: 13, url: 'https://relay.example/', status: 'complete' }), tabUpdates[0](13, { status: 'complete' }, home)]);
+    await moved();
+    chrome.tabs.get = get;
+    assert.deepEqual(offers().map((o) => o.password), ['relayed']);
+  }
   // the page left with its bar: a redirect keeps the offer for the next page, a closed tab must not leave its password behind
   for (const open of [true, false]) {
     await fresh([A]);

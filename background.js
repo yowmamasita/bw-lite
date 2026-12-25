@@ -217,7 +217,7 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
   await dropOffers(tabId, { ...offer, password }); // this one is newer
   // domain: sign-in often lands on another subdomain (login.example.com -> app.example.com)
   const again = !!prev?.offer && !prev.shown && prev.offer.password === password;
-  await session.set({ [key]: { at: now, username, url, origin, again, offer: { ...offer, password, origin, domain: bw.baseDomain(page.hostname) } } });
+  await session.set({ [key]: { at: now, username, url, origin, again, named, offer: { ...offer, password, origin, domain: bw.baseDomain(page.hostname) } } });
   // a single-page app may have moved on before this was stored; onUpdated then found nothing to offer
   const from = frameId === 0 ? href : tabUrl; // where the tab was; a frame knows only its own address
   const tab = typeof from === 'string' && await chrome.tabs.get(tabId).catch(() => null);
@@ -230,16 +230,18 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   if (!(info.status === 'complete' || (info.url && tab.status === 'complete'))) return;
   await (submitting = submitting.catch(() => {}).then(async () => { // in turn: a submission must not change what this reads
     await forgetOffer(tabId, (key, offer) => offer.expires <= Date.now()); // left behind by a page that is gone
-    await offerSave(tabId, tab);
+    // where the tab is by now: another page may have been passed on the way, on another site too
+    const now = await chrome.tabs.get(tabId).catch(() => null);
+    if (now?.status !== 'loading') await offerSave(tabId, now?.url ? now : tab);
   }));
 });
 async function offerSave(tabId, tab) {
   const name = `pending:${tabId}`;
   const p = await withStateLock(async () => {
     const { [name]: pending } = await session.get(name);
-    if (pending?.shown) { // only looked at: as if just the username had been given
-      const { offer, shown, again, ...rest } = pending;
-      await session.set({ [name]: rest });
+    if (pending?.shown) { // only looked at: what is left is a username from the step before, not one beside that password
+      const { at, url, origin, named } = pending;
+      await session.set({ [name]: { at, username: named ? '' : pending.username, url, origin } });
       return null;
     }
     // offered once, or dropped; a password on its own after it may be a second try or, from an account chooser, someone else's
