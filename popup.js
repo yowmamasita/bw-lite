@@ -26,9 +26,11 @@ function h(tag, props = {}, ...kids) {
     if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
     else if (v != null && v !== false) el[k] = v;
   }
-  el.append(...kids.flat().filter((k) => k != null && k !== false && k !== '' && k !== 0)); // `n && node` children
+  el.append(...present(kids));
   return el;
 }
+const present = (kids) => kids.flat().filter((k) => k != null && k !== false && k !== '' && k !== 0); // `n && node` children
+const render = (...kids) => app.replaceChildren(...present(kids)); // which would print the others as "false" or "null"
 const field = (label, el) => h('label', {}, label, el);
 const title = (text) => h('h1', {}, text, themeButton());
 const newId = () => crypto.randomUUID().slice(0, 8);
@@ -416,7 +418,7 @@ function loginView() {
   },
     field('Server', server), field('Email', email), field('Master password', pw), field('Label', label), codeField,
     h('div', { className: 'inline' }, btn, accounts.length && h('button', { type: 'button', onclick: accountsView }, 'Cancel')), err);
-  app.replaceChildren(title(accounts.length ? 'Add vault' : 'BW Lite'), form);
+  render(title(accounts.length ? 'Add vault' : 'BW Lite'), form);
   email.focus();
 }
 
@@ -444,7 +446,7 @@ function unlockView() {
     field(`Master password${todo.length > 1 ? ' (tried on every locked vault)' : ''}`, pw),
     h('p', { className: 'muted' }, `Locked: ${todo.map((a) => a.label).join(', ')}`),
     h('div', { className: 'inline' }, btn, unlocked().length && h('button', { type: 'button', onclick: vaultView }, 'Skip')), err);
-  app.replaceChildren(title('BW Lite'), form, pk ? elsewhere() : h('button', { className: 'link', onclick: accountsView }, 'Vaults'));
+  render(title('BW Lite'), form, pk ? elsewhere() : h('button', { className: 'link', onclick: accountsView }, 'Vaults'));
   pw.focus();
   if (pk) fitWindow();
 }
@@ -464,7 +466,7 @@ function accountsView() {
         h('button', { title: 'Lower autofill priority', disabled: i === accounts.length - 1, onclick: () => move(i, 1) }, '↓'),
         remove));
   });
-  app.replaceChildren(title('Vaults'),
+  render(title('Vaults'),
     h('p', { className: 'muted' }, 'Order is the autofill priority: the first vault with a login for the site fills, unless you last used another one there.'),
     h('div', { className: 'list' }, rows),
     h('div', { className: 'inline' },
@@ -571,12 +573,14 @@ function repromptView(i, next) {
       run(btn, err, async () => {
         const k = a && keys[a.id] && await bw.unlock(pw.value, a.email, a.kdf, a.protectedKey);
         if (!k || !keys[a.id] || bw.b64(k) !== bw.b64(keys[a.id])) throw new Error('Wrong master password');
+        const now = vault.find((x) => x.a === i.a && x.id === i.id);
         vaultView();
-        await next().catch((e) => status(e?.message || String(e))); // this form is gone by now
+        if (!now) return status('This login was deleted meanwhile');
+        await next(now).catch((e) => status(e?.message || String(e))); // this form is gone by now
       });
     },
   }, field(`Master password for ${i.name || 'this login'}`, pw), h('div', { className: 'inline' }, btn, h('button', { type: 'button', onclick: vaultView }, 'Cancel')), err);
-  app.replaceChildren(title('BW Lite'), form);
+  render(title('BW Lite'), form);
   pw.focus();
 }
 
@@ -656,7 +660,7 @@ async function copy(btn, text) {
 async function fill(item, confirmed) {
   const key = keys[item.a];
   if (!key) return status('Vault locked; unlock it before filling');
-  if (item.reprompt && !confirmed) return repromptView(item, () => fill(item, true));
+  if (item.reprompt && !confirmed) return repromptView(item, (now) => fill(now, true));
   let code = null;
   if (item.totp) code = (await bw.totp(item.totp).catch(() => null))?.code;
   const guard = async () => {
@@ -675,8 +679,8 @@ async function fill(item, confirmed) {
 
 function totpButton(item) {
   const b = h('button', { className: 'quiet totp', title: 'Copy TOTP code', onclick: async () => {
-    const send = async () => copy(b, (await bw.totp(item.totp)).code);
-    return item.reprompt ? repromptView(item, () => send().then(() => status('Code copied'))) : send();
+    const send = async (now = item) => copy(b, (await bw.totp(now.totp)).code);
+    return item.reprompt ? repromptView(item, (now) => send(now).then(() => status('Code copied'))) : send();
   } });
   if (item.reprompt) return (b.textContent = 'TOTP'), b; // like the password: not shown
   const tick = () => bw.totp(item.totp).then((t) => (b.textContent = `${t.code} · ${t.remaining}s`), () => (b.textContent = 'bad TOTP'));
@@ -711,7 +715,7 @@ function vaultView() {
       here.includes(i) && h('button', { className: i === top ? 'primary' : '', title: i === top ? 'Fill (Enter)' : 'Fill', onclick: () => fill(i) }, 'Fill'),
       i.username && quiet('user', 'Copy username', (e) => copy(e.target, i.username)),
       i.password && i.viewPassword !== false && quiet('pass', 'Copy password',
-        (e) => (i.reprompt ? repromptView(i, () => copy(e.target, i.password).then(() => status('Password copied'))) : copy(e.target, i.password))),
+        (e) => (i.reprompt ? repromptView(i, (now) => copy(e.target, now.password).then(() => status('Password copied'))) : copy(e.target, i.password))),
       quiet('edit', 'Edit', () => openEdit(i).catch((e) => status(e.message)))));
   const draw = () => {
     const s = q.value.trim().toLowerCase();
@@ -771,7 +775,7 @@ function vaultView() {
   const stillLocked = locked().length;
   const theme = themeButton();
   theme.className = 'quiet';
-  app.replaceChildren(
+  render(
     h('div', { className: 'bar' }, h('span', { className: 'brand' }, 'BW Lite'),
       h('nav', {}, quiet('new', 'Add login', () => editView(null)), syncBtn, quiet('lock', 'Lock all vaults', lockAll), theme)),
     h('header', {}, q), context, list, h('p', { id: 'status', className: 'err' }),
@@ -831,7 +835,7 @@ function editView(item) {
       h('button', { type: 'button', onclick: () => ((pass.value = genPassword()), (pass.type = 'text')) }, 'Gen'))),
     field('TOTP', totp), field('URLs', uris), field('Notes', notes),
     h('div', { className: 'inline' }, btn, h('button', { type: 'button', onclick: vaultView }, 'Cancel'), item && !readOnly && del), err);
-  app.replaceChildren(title(item ? 'Edit login' : 'Add login'), item && accounts.length > 1 && h('p', { className: 'muted' }, vaultTag(item.a)), form);
+  render(title(item ? 'Edit login' : 'Add login'), item && accounts.length > 1 && h('p', { className: 'muted' }, vaultTag(item.a)), form);
   name.focus();
 }
 
@@ -844,7 +848,7 @@ function closeSave() {
   saveCancelled = true;
   sv = null;
   if (saveTimer) clearTimeout(saveTimer), saveTimer = null;
-  app.replaceChildren();
+  render();
   if (active) {
     session.remove(`save:${modeKey}`);
     window.close();
@@ -940,7 +944,7 @@ function passkeyView() {
     try { return { i, p, id: bw.b64u(bw.credIdBytes(p.credentialId)) }; } catch { return null; }
   }).filter(Boolean));
   const show = (heading, text, rows, extra = '') =>
-    (app.replaceChildren(title(heading), h('p', { className: 'muted' }, text, ' ',
+    (render(title(heading), h('p', { className: 'muted' }, text, ' ',
       locked().length && h('button', { className: 'link', onclick: unlockView }, `${locked().length} locked`)),
     h('div', { id: 'passkeys', className: 'list' }, rows), extra, elsewhere(), err), fitWindow());
 
@@ -997,7 +1001,7 @@ function saveView() {
   // the logins an update can mean: the same username may be saved for several apps of one site
   const choices = (kind === 'update' && sv.choices || []).filter((c) => keys[c.a]);
   const site = (uri) => uri.replace(/^https?:\/\//i, '').replace(/\/$/, '');
-  const label = (c) => [c.name || '(no name)', [...new Set(c.uris.map(site))].join(', '), accounts.length > 1 && acct(c.a)?.label].filter(Boolean).join(' · ');
+  const label = (c) => [c.name || '(no name)', new Set(choices.map((x) => x.username)).size > 1 && (c.username || '(no username)'), [...new Set(c.uris.map(site))].join(', '), accounts.length > 1 && acct(c.a)?.label].filter(Boolean).join(' · ');
   const which = choices.length > 1 && h('select', {}, choices.map((c, n) => h('option', { value: n }, label(c))));
   const save = h('button', {
     className: 'primary',
@@ -1027,9 +1031,9 @@ function saveView() {
       close();
     },
   }, 'Never');
-  app.replaceChildren(
+  render(
     h('div', { className: 'bar' }, h('span', { className: 'brand' }, 'BW Lite')),
-    h('p', {}, kind === 'add' ? `Save the login${username ? ` for ${username}` : ''}?` : `Update the password for ${username || 'this login'}?`),
+    h('p', {}, kind === 'add' ? `Save the login${username ? ` for ${username}` : ''}?` : `Update the password for ${new Set(choices.map((c) => c.username)).size > 1 ? 'which login' : username || 'this login'}?`),
     choices.length === 1 && h('p', { className: 'muted' }, label(choices[0])), which && field('Login', which),
     h('div', { className: 'inline' }, target, save, never, h('button', { onclick: close }, 'Not now')), err);
 }
@@ -1041,4 +1045,4 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-start().catch((e) => mode === 'save' ? closeSave() : app.replaceChildren(h('p', { className: 'err' }, e?.message || String(e))));
+start().catch((e) => mode === 'save' ? closeSave() : render(h('p', { className: 'err' }, e?.message || String(e))));

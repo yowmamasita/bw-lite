@@ -116,7 +116,9 @@ if (!globalThis.bwliteFill) {
   // --- logins being submitted: background.js offers to save them after the page navigates
   function capture() {
     const { all, user, guess } = loginFields(true);
-    const pws = all.filter((i) => isPassword(i) && i.value);
+    const fields = all.filter(isPassword), pws = fields.filter((i) => i.value);
+    // a button on a change-password form that isn't filled in yet, or whose repeated password differs (Cancel, Show)
+    if (pws.length > 1 && (pws.length < fields.length || (pws.length > 2 && pws.at(-1).value !== pws.at(-2).value))) return;
     const unsure = pws.some(unclear);
     if (!unsure) for (const i of pws) submitted.set(i, i.value);
     const username = user?.value.trim() || '';
@@ -131,7 +133,7 @@ if (!globalThis.bwliteFill) {
   // --- the save bar, top frame only
   let bar, barKey;
   const removeBar = () => { bar?.remove(); bar = null; };
-  const drop = (key) => { removeBar(); chrome.runtime.sendMessage({ bwliteSaveDrop: key }).catch(() => {}); }; // and forget the password
+  const drop = (key, left) => { removeBar(); chrome.runtime.sendMessage({ bwliteSaveDrop: key, left }).catch(() => {}); }; // and forget the password
   const button = (root, text, onclick) => {
     const b = document.createElement('button');
     b.textContent = text;
@@ -170,7 +172,7 @@ if (!globalThis.bwliteFill) {
     const shownBar = bar;
     setTimeout(() => bar === shownBar && drop(key), 60e3); // the offer expires then
   };
-  addEventListener('pagehide', () => bar && drop(barKey)); // the bar goes with the page
+  addEventListener('pagehide', () => bar && drop(barKey, true)); // the bar goes with the page
   chrome.runtime.onMessage.addListener((m) => {
     if (m?.bwliteBar === false) return removeBar(); // a later login made it pointless
     if (typeof m?.bwliteBar !== 'string' || !/^[0-9a-f-]{20,100}$/.test(m.bwliteBar) || window !== top) return;

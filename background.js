@@ -177,15 +177,15 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
   const logins = forSite(v, url);
   const lower = username.toLowerCase();
   // A change-password form names its login by the old password. Without that or a username it could be any login's.
-  const changed = current ? logins.filter((i) => i.password === current) : [];
-  const same = changed.length ? changed : logins.filter((i) => username && i.username.toLowerCase() === lower);
+  const changed = current ? logins.filter((i) => i.password === current) : [], named = (list) => list.filter((i) => username && i.username.toLowerCase() === lower);
+  const same = named(changed).length ? named(changed) : changed.length ? changed : named(logins);
   if (logins.some((i) => i.password === password && (!username || i.username.toLowerCase() === lower)) || (!username && !same.length && logins.length)) {
     // e.g. the right password after a wrong one that is still being offered
     await dropOffers(tabId);
     return session.remove(key);
   }
   // Some sites mask a one-time code without saying what it is. Only where the password before was a PIN is this one, too.
-  const before = same[0]?.password ?? prev?.offer?.password;
+  const before = prev?.offer?.password ?? same[0]?.password;
   if (/^\d{4,10}$/.test(password) && (before === undefined ? !username || prev?.unsure : !/^\d+$/.test(before))) return unclear();
   await dropOffers(tabId, password, same[0]?.username ?? username); // this one is newer
   const offer = same.length ? { kind: 'update', a: same[0].a, id: same[0].id, username: same[0].username,
@@ -237,6 +237,16 @@ async function forgetOffer(tabId, onlyIf = () => true) {
   const { [`save:${key}`]: offer } = await session.get(`save:${key}`);
   if (offer && !onlyIf(key, offer)) return;
   await session.remove(offer?.opened ? name : [name, `save:${key}`]);
+}
+// The bar was dismissed, ran out or left with its page. Nobody could read one shown for a moment on a page that was only
+// passed through (a redirect after signing in), so that offer waits for the next page.
+async function barGone(tabId, key, left) {
+  const saved = `save:${key}`, name = `pending:${tabId}`, s = await session.get([saved, name]), offer = s[saved];
+  if (left && offer?.tabId === tabId && !offer.opened && !s[name]?.offer && Date.now() - (offer.expires - 60e3) < 3000) {
+    const { tabId: _, expires, ...rest } = offer;
+    await session.set({ [name]: { at: Date.now(), username: '', url: offer.origin, origin: offer.origin, offer: rest } });
+  }
+  await forgetOffer(tabId, (k) => k === key);
 }
 chrome.tabs.onRemoved.addListener((tabId) => { session.remove(`pending:${tabId}`); forgetOffer(tabId); });
 
@@ -344,7 +354,7 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
     : m?.bwliteMenu === true && sender.tab && http(sender.url) ? menu(sender)
     : typeof m?.bwliteFillKey === 'string' && m.bwliteFillKey.length < 200 && sender.tab && http(sender.url) ? fillFromMenu(m.bwliteFillKey, sender)
     : m?.bwliteSubmit && sender.tab ? (submitting = submitting.then(() => submitted(sender, m.bwliteSubmit)).catch(() => {})).then(() => null)
-    : typeof m?.bwliteSaveDrop === 'string' && sender.tab && sender.frameId === 0 ? forgetOffer(sender.tab.id, (key) => key === m.bwliteSaveDrop).then(() => null)
+    : typeof m?.bwliteSaveDrop === 'string' && sender.tab && sender.frameId === 0 ? (submitting = submitting.then(() => barGone(sender.tab.id, m.bwliteSaveDrop, m.left)).catch(() => {})).then(() => null)
     : requestId(m?.bwliteAbort) && senderOrigin ? abortPasskey(m.bwliteAbort, sender.tab.id).then(() => null)
     : typeof m?.bwliteSaveOpen === 'string' ? openSave(m.bwliteSaveOpen, sender)
     : m?.bwliteUsed && typeof m.bwliteUsed.a === 'string' && m.bwliteUsed.a.length < 65

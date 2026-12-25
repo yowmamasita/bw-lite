@@ -534,6 +534,20 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
   assert.equal(pending(), undefined, 'a password without a username is not given to the only login saved');
   await send('', 'new-pw', 'real-pw');
   assert.deepEqual([pending().id, pending().password], ['m1', 'new-pw'], 'unless its old password is there, too');
+  await sessionStore.set({ 'm:list': JSON.stringify([{ id: 'm1', name: 'M', username: 'alice', password: 'real-pw', uris: ['https://two.example'] },
+    { id: 'm2', name: 'M', username: 'bob', password: 'real-pw', uris: ['https://two.example'] }]) });
+  await send('bob', 'new-pw', 'real-pw');
+  assert.deepEqual(pending().choices.map((c) => c.username), ['bob'], 'two logins with one password: the form names one');
+  await sessionStore.remove('pending:13');
+  await send('', 'new-pw', 'real-pw');
+  assert.deepEqual(pending().choices.map((c) => c.username), ['alice', 'bob'], 'or it is asked');
+  await sessionStore.remove('pending:13');
+  await sessionStore.set({ 'm:list': JSON.stringify([{ id: 'm1', name: 'M', username: 'alice', password: '1234', uris: ['https://two.example'] }]) });
+  await send('alice', 'words-now');
+  await send('alice', '123456');
+  assert.equal(pending(), undefined, 'a code after a password, where a PIN is still saved');
+  await sessionStore.set({ 'm:list': JSON.stringify([{ id: 'm1', name: 'M', username: 'alice', password: 'real-pw', uris: ['https://two.example'] }]) });
+  await sessionStore.remove('pending:13');
   await send('newcomer', 'first-pw');
   await moved();
   await send('newcomer', '123456');

@@ -288,7 +288,11 @@ async function firefox(bin, profile) {
 
 const coverage = process.env.COVERAGE ? [] : null;
 let b;
-const text = (page) => page.eval(() => document.body.innerText);
+const text = async (page) => {
+  const t = await page.eval(() => (/extension:$/.test(location.protocol) ? '' : 'page:') + document.body.innerText);
+  if (!t.startsWith('page:')) assert.ok(!/\b(false|true|null|undefined|NaN|\[object)\b/i.test(t), `an empty value is shown as text: ${t.slice(0, 200)}`);
+  return t.replace(/^page:/, '');
+};
 const button = (page, label, nth = 0) => page.eval((l, i) => { const all = [...document.querySelectorAll('button')].filter((x) => x.textContent === l); if (!all[i]) throw new Error(`no button ${l} in: ${document.body.innerText.replace(/\s+/g, ' ').slice(0, 300)}`); all[i].click(); }, label, nth).catch((e) => { if (e.message !== 'page closed') throw e; }); // the click may close its own window
 const shows = (page, words, ms) => until(`“${words}”`, async () => { const t = await text(page); if (!t.toLowerCase().includes(words.toLowerCase())) throw new Error(`page shows: ${t.replace(/\s+/g, ' ').slice(0, 300)}`); return true; }, ms);
 const value = (page, selector) => page.eval((s) => document.querySelector(s)?.value, selector);
@@ -751,6 +755,38 @@ test('a second PIN with the password shown closes the first one\'s offer', async
   await p.close(); await s.close();
 });
 
+test('leaving a half-filled change-password form offers nothing', async () => {
+  const p = await visit(url('multi', '/change'));
+  for (const [id, v] of [['#old', 'pw-m1'], ['#pw', 'pw-ha']]) { await p.click(id); await p.type(v); }
+  await p.press('Escape');
+  await p.click('#go');
+  await waitAt(p, '/welcome');
+  await sleep(300);
+  assert.equal(await has(p, 'bwlite-save'), false);
+  await p.close();
+});
+
+test('a re-prompt copies what a sync brought meanwhile', async () => {
+  const id = await addCipher(ben, { name: 'Renewed', username: 'renewed', password: 'pw-stale', uris: [], reprompt: 1 });
+  const p = await popupTab(), q = await popupTab();
+  const synced = async (page, pw) => { await button(page, 'sync'); await until('the sync', async () => Object.values(await storage(page, 'session')).some((v) => typeof v === 'string' && v.includes(pw))); };
+  await synced(p, 'pw-stale');
+  await until('the list', () => p.eval(() => document.getElementById('sync')?.textContent === 'sync'));
+  await p.eval(() => { const x = document.getElementById('search'); x.value = 'renewed'; x.dispatchEvent(new Event('input')); });
+  await noteCopies(p);
+  await button(p, 'pass');
+  await shows(p, 'Master password for Renewed');
+  const c = ben.ciphers.get(id);
+  c.login.password = await bw.encrypt('pw-current', ben.key);
+  c.revisionDate = revision();
+  await synced(q, 'pw-current');
+  await form(p, { 'Master password': 'master one' });
+  await button(p, 'Continue');
+  await shows(p, 'Password copied');
+  assert.deepEqual(await p.eval(() => window.copied), ['pw-current']);
+  await p.close(); await q.close();
+});
+
 test('a change-password form updates the login its old password belongs to', async () => {
   const p = await visit(url('multi', '/change'));
   for (const [id, v] of [['#old', 'pw-m1'], ['#pw', 'pw-fresh'], ['#again', 'pw-fresh']]) { await p.click(id); await p.type(v); }
@@ -870,6 +906,13 @@ test('a wrong password on offer is dropped once the right one is used, or the pa
   await submitLogin(p, 'newbie', 'pw-wrong');
   await bar(p);
   assert.equal(await kept(), 2);
+  await p.eval(() => { location.href = '/welcome'; }); // gone before anyone could read it: a redirect after signing in
+  await waitAt(p, '/welcome');
+  await bar(p);
+  await s.eval(async () => { // as if it had been there for a while
+    const all = await chrome.storage.session.get(null);
+    for (const k in all) if (k.startsWith('save:')) await chrome.storage.session.set({ [k]: { ...all[k], expires: all[k].expires - 10e3 } });
+  });
   await p.eval(() => { location.href = '/plain'; });
   await waitAt(p, '/plain');
   await until('it to be forgotten with the page', async () => !await kept());
