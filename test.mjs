@@ -593,6 +593,7 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
     ['a long recovery code', [A], [send('alice', 'pw-a'), next, send('alice', '123456789012')], none],
     ['a PIN typed on after a click on Show', [{ ...A, password: '1234' }], [send('alice', '98'), send('alice', '9876')], update('A', '9876')],
     ['a PIN for a PIN', [{ ...A, password: '1234' }], [send('alice', '9876')], update('A', '9876')],
+    ['a changed PIN', [{ ...A, password: '2468' }], [change('', '2468', '1357')], update('A', '1357')],
     ['a new PIN', [], [send('carol', '9876')], add('carol', '9876')],
   ];
   await localStore.set({ accounts: [{ id: 'm', label: 'M' }], neverSave: ['never.two.example'] });

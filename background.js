@@ -206,7 +206,7 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
     return session.set({ [key]: { at: now, username: '', url, origin, unsure: true, sent: true } });
   }
   // Some sites mask a one-time code without saying what it is.
-  if (digits(password) && ((sent && !more) || prev?.unsure || !username || same.some((i) => !digits(i.password)))) return unclear();
+  if (digits(password) && ((sent && !more) || (!changing && (prev?.unsure || !username)) || same.some((i) => !digits(i.password)))) return unclear();
   const can = same.filter((i) => i.edit !== false); // the others are read-only: shared by an organization
   if (same.length && !can.length) return unclear();
   const offer = can.length ? { kind: 'update', a: can[0].a, id: can[0].id, username: can[0].username,

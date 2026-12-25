@@ -22,14 +22,15 @@ if (!globalThis.bwliteFill) {
   // Some sites mask a one-time code like a password. The attribute, because Firefox's property hides that value.
   const isCode = (i) => {
     const kind = i.getAttribute('autocomplete') || '', name = `${i.name} ${i.id}`;
-    return /one-time-code/i.test(kind) || (!/password/i.test(kind) && !/passw|pwd/i.test(name) && /(^|[^a-zA-Z])t?otp|O(TP|tp)|2fa|2FA|mfa|M(FA|fa)/.test(name));
+    return /one-time-code/i.test(kind) || (!/password/i.test(kind) && !/passw|pwd/i.test(name) && /(^|[^a-zA-Z])t?otp|O(TP|tp)|2fa|2FA|mfa|M(FA|fa)/.test(name))
+      || (!/passw|pwd/i.test(name) && /(verif[a-z]*|auth[a-z]*|security|recovery|backup|sms|login)[-_]?code|verification|two[-_]?factor/i.test(name));
   };
   // "Show password" changes the type, or puts another field in its place that says what it is or has the same telling name.
   // Any other name proves nothing: the next step may use it for the username.
-  const secrets = new Set(), field = (i) => `${i.name}\n${i.id}`; // name and id of each password field seen here
+  const secrets = new Set(), names = (i) => [i.name, i.id].filter((n) => /pass|pwd|secret|pin|old|current|new/i.test(n)); // telling names of password fields seen here
   const isPassword = (i) => !isCode(i) && (i.type === 'password' || (i.type === 'text' && (passwords.get(i) === identity(i)
-    || /(current|new)-password/i.test(i.getAttribute('autocomplete'))
-    || (/pass|pwd|secret|pin|old|current|new/i.test(field(i)) && secrets.has(field(i)) && !/user|mail/i.test(i.getAttribute('autocomplete'))))));
+    || /current-password/i.test(i.getAttribute('autocomplete')) // not new-password: sites put that on any field to keep the browser from filling it
+    || (names(i).some((n) => secrets.has(n)) && !/user|mail/i.test(i.getAttribute('autocomplete'))))));
   // Other digits in an unmasked field that already sent a password: a second PIN or the next step's code, nobody can tell.
   // (Longer ones are the same PIN, sent early by the click on "show password".)
   const unclear = (i) => i.type === 'text' && submitted.has(i) && !i.value.startsWith(submitted.get(i)) && /^\d{4,10}$/.test(i.value);
@@ -38,7 +39,7 @@ if (!globalThis.bwliteFill) {
   const loginFields = (loose, reading) => {
     const root = document.activeElement?.closest('form') || document;
     const all = [...root.querySelectorAll('input')].filter((i) => visible(i, reading));
-    for (const i of all) if (i.type === 'password') (passwords.set(i, identity(i)), secrets.add(field(i)));
+    for (const i of all) if (i.type === 'password') (passwords.set(i, identity(i)), names(i).forEach((n) => secrets.add(n)));
     const isName = (i) => i.type === 'email' || /user|mail|login/i.test(i.autocomplete + i.name + i.id);
     let fields = all.filter(isPassword);
     // one put in its place that says nothing: it has the text sent at that click, or more

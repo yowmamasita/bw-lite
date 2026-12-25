@@ -132,6 +132,9 @@ const PAGES = {
   '/reused': `<div id=box><input id=field type=password placeholder=Password><button type=button id=go onclick="box.innerHTML='<input id=field type=text autocomplete=email placeholder=Email>'">Back</button></div>`,
   '/bareold': `<form method=post action=/welcome><input type=password autocomplete=current-password id=a><button type=button id=show onclick="const n=document.createElement('input');n.autocomplete='current-password';n.value=a.value;a.replaceWith(n)">Show</button><input id=pw type=password autocomplete=new-password><button id=go>Change</button></form>`,
   '/step2show': `<form method=post action=/welcome><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><button id=go>Sign in</button></form>`,
+  '/nofill': `<form method=post action=/welcome><input id=user name=username autocomplete=new-password><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
+  '/otherid': `<form method=post action=/welcome><input id=current type=password name=currentPassword><button type=button id=show onclick="const c=document.getElementById('current'),n=c.cloneNode();n.type='text';n.id='currentVisible';n.value=c.value;c.replaceWith(n)">Show</button><input id=pw type=password name=newPassword autocomplete=new-password><button id=go>Change</button></form>`,
+  '/verify': `<form method=post action=/welcome><input id=pw type=password name=verificationCode inputmode=numeric maxlength=6><button id=go>Verify</button></form>`,
   '/company2': `<form method=post action=/welcome><input id=company name=login_company><input id=acct name=kunde><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
   '/recovery': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.type='text';pw.name='recovery_code';pw.value='';this.id='verify'">Next</button>`,
   '/swap2': `<form method=post action=/welcome><input id=user type=email name=email><input id=pw type=password name=user[password]><button type=button id=show onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;pw.replaceWith(n)">Show</button><button id=go>Sign in</button></form>`,
@@ -1001,6 +1004,35 @@ test('a look at the password with Show does not lose the offer of a two-step log
   await gone(w);
   await p.close();
 });
+
+test('a username field marked new-password against autofill still gets the username', async () => {
+  const p = await visit(url('site', '/nofill'));
+  const popup = await toolbarPopup(p);
+  await button(popup, 'Fill');
+  await gone(popup);
+  assert.equal(await value(p, '#pw'), 'pw-ben');
+  assert.ok(!['', 'pw-ben'].includes(await value(p, '#user')));
+  await p.close();
+}, 'Chrome');
+
+test('Fill keeps out of the new password when the current one was shown in a field with another id', async () => {
+  const p = await visit(url('site', '/otherid'));
+  await p.click('#show');
+  const popup = await toolbarPopup(p);
+  await button(popup, 'Fill');
+  await gone(popup);
+  assert.deepEqual([await value(p, '#currentVisible'), await value(p, '#pw')], ['pw-ben', '']);
+  await p.close();
+}, 'Chrome');
+
+test('a masked verification code field does not get the password', async () => {
+  const p = await visit(url('site', '/verify'));
+  const popup = await toolbarPopup(p);
+  await button(popup, 'Fill');
+  await sleep(500);
+  assert.equal(await value(p, '#pw'), '');
+  await popup.close(); await p.close();
+}, 'Chrome');
 
 test('a page that submits as soon as it is filled gets no offer', async () => {
   const p = await visit(url('multi', '/autosubmit'));
