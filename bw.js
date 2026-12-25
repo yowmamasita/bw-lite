@@ -30,7 +30,6 @@ export function urls(server) {
 
 // --- keys ---------------------------------------------------------------
 
-// kdf.salt: what the server says the account is salted with; without one it is the email.
 export async function makeMasterKey(password, email, kdf) {
   const salt = te.encode(kdf.salt || email.trim().toLowerCase());
   if (kdf.kdf === 0) {
@@ -100,11 +99,14 @@ async function post(url, body, headers = {}) {
   return { ok: r.ok, status: r.status, json: await r.json().catch(() => ({})) };
 }
 
+// salt: only one that is really another than the email. The official apps ignore it and use the email in lower case, so one
+// that differs in case or spaces must not be used.
+const norm = (s) => String(s || '').trim().toLowerCase();
 export async function prelogin(server, email) {
   const { identity, api } = urls(server);
   for (const base of [identity, api]) {
     const r = await post(`${base}/accounts/prelogin`, JSON.stringify({ email }), { 'Content-Type': 'application/json' });
-    if (r.ok) return { kdf: r.json.kdf, kdfIterations: r.json.kdfIterations, kdfMemory: r.json.kdfMemory, kdfParallelism: r.json.kdfParallelism, ...(r.json.salt && { salt: r.json.salt }) };
+    if (r.ok) return { kdf: r.json.kdf, kdfIterations: r.json.kdfIterations, kdfMemory: r.json.kdfMemory, kdfParallelism: r.json.kdfParallelism, ...(norm(r.json.salt) !== norm(email) && r.json.salt && { salt: r.json.salt }) };
   }
   throw new Error('Could not reach the server (prelogin failed)');
 }

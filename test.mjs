@@ -148,6 +148,8 @@ await bw.saveCipher({ server: 'https://vault.example', tokens: { access: jwt, ex
     assert.deepEqual(r.userKey, key, 'salt from the server');
     assert.deepEqual(await bw.unlock('pw', mail, r.kdf, r.protectedKey), key, 'and it is kept for unlocking');
     assert.equal(Buffer.from(sent, 'base64url').toString(), mail);
+    globalThis.fetch = async () => answer(200, { ...kdf, salt: ' A@B.c' });
+    assert.equal((await bw.prelogin('https://vault.example', 'a@b.C')).salt, undefined, 'the email in another case, as the official apps read it');
   }
   globalThis.fetch = async (u) => (String(u).includes('prelogin') ? answer(200, { kdf: 0, kdfIterations: 5000 }) : answer(400, { ErrorModel: { Message: 'Please update your app to continue using Bitwarden' } }));
   await assert.rejects(bw.login('https://vault.example', 'a@b.c', 'pw', 'd'), /new encryption \(V2\)/, 'updating BW Lite would not help');
