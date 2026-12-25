@@ -252,6 +252,7 @@ async function chrome(bin, profile) {
         const t = (await targets()).find((x) => x.type === 'service_worker' && x.url.includes(id));
         return !t || !await (await attach(t.targetId)).eval(() => !!self.old);
       });
+      await sleep(500); // the target goes first; a message in the moment of the stop itself is lost, and nobody is that quick
     },
     quit: () => new Promise((done) => { p.on('exit', done); send('Browser.close').catch(() => {}); setTimeout(() => p.kill('SIGKILL'), 3000).unref(); }),
   };
