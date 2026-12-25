@@ -98,6 +98,7 @@ const PAGES = {
   '/reuse': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.type='text';pw.name='otp';pw.value='';this.id='verify'">Next</button>`,
   '/number': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.value='';pw.type='number';this.id='verify'">Next</button>`,
   '/masked': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.value='';pw.autocomplete='one-time-code';this.id='verify'">Next</button>`,
+  '/maskedname': `<input id=user name=username><input id=pw type=password name=hotpassword><button id=go onclick="pw.value='';pw.name='userOtp';this.id='verify'">Next</button>`,
   '/retry': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="history.pushState(0,'','/failed');user.value=pw.value=''">Sign in</button>`,
   '/child': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="parent.postMessage('in','*')">Sign in</button>`,
   '/embed': `<iframe id=f src="/child" width=600 height=300></iframe><script>onmessage=(e)=>e.data==='in'&&history.pushState(0,'','/home')</script>`,
@@ -490,6 +491,7 @@ test('shortcut fills the top login, but never a re-prompt one, and survives a st
   const shortcut = async (host) => {
     const p = await visit(url(host));
     await p.click('#user'); // wakes the worker
+    await until('the worker', async () => (await b.worker()).eval(() => typeof chrome === 'object' && !!chrome.commands?.onCommand));
     await (await b.worker()).eval(async (h) => { chrome.commands.onCommand.dispatch('autofill', (await chrome.tabs.query({ url: `*://${h}.example/*` }))[0]); }, host);
     return p;
   };
@@ -575,6 +577,10 @@ test('a two-step login is offered with its username', async () => {
   const p = await visit(url('step', '/step1'));
   await submitLogin(p, 'two@step', null);
   await waitAt(p, '/step2');
+  const s = await popupTab();
+  await until('the username to be kept', async () => Object.values(await storage(s, 'session')).some((v) => v?.username === 'two@step'));
+  await s.close();
+  await p.front();
   if (b.stopWorker) await b.stopWorker();
   await submitLogin(p, null, 'pw-step');
   await waitAt(p, '/welcome');
@@ -641,7 +647,7 @@ test('a password field reused for a code is not a password', async () => {
   await p.close();
 });
 
-for (const [what, path] of [['turned into a number field', '/number'], ['that asks for a one-time code', '/masked']]) test(`a password field ${what} is not a password`, async () => {
+for (const [what, path] of [['turned into a number field', '/number'], ['that asks for a one-time code', '/masked'], ['named like a code', '/maskedname']]) test(`a password field ${what} is not a password`, async () => {
   const p = await visit(url('step', path));
   await submitLogin(p, 'num-user', 'pw-num');
   await p.click('#pw'); await p.type('456456');
@@ -662,6 +668,13 @@ test('a wrong password on offer is dropped once the right one is used, or the pa
   await bar(p);
   await submitLogin(p, 'newbie', 'pw-newer');
   await until('the bar to go', async () => !await has(p, 'bwlite-save'));
+  await until('the wrong password to be forgotten', async () => !await kept());
+  await submitLogin(p, 'newbie', 'pw-wrong');
+  await bar(p);
+  const w = await reviewSave(p); // also when it is being reviewed
+  await p.front();
+  await submitLogin(p, 'newbie', 'pw-newer');
+  await gone(w);
   await until('the wrong password to be forgotten', async () => !await kept());
   await submitLogin(p, 'newbie', 'pw-wrong');
   await bar(p);
@@ -1177,6 +1190,7 @@ test('edit: URL match types stay with their URLs', async () => {
   assert.deepEqual(await edit({ Notes: 'only this' }), [5, 3, 1]);
   assert.deepEqual(await edit({ URLs: 'https://dup.example\nhttps://dup.example\nhttps://z2.example' }), [5, 3, 1], 'an edited URL keeps its rule');
   assert.deepEqual(await edit({ URLs: 'https://dup.example\nhttps://dup2.example\nhttps://z2.example' }), [5, 3, 1], 'also when its twin stays');
+  assert.deepEqual(await edit({ URLs: 'https://dup.example\nhttps://z2.example\nhttps://dup.example' }), [5, 1, 5], 'a copy takes the rule of its original');
   assert.deepEqual(await edit({ URLs: 'https://first.example\nhttps://z2.example' }), [5, 1]);
   assert.deepEqual(await edit({ URLs: 'https://put.example\nhttps://first.example\nhttps://z2.example' }), [null, 5, 1], 'one put before them takes no rule from them');
   await p.close();

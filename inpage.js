@@ -16,7 +16,8 @@ if (!globalThis.bwliteFill) {
   // for something else (the code of the next step), which changes more than its type.
   const passwords = new WeakMap();
   const identity = (i) => [i.name, i.id, i.autocomplete, i.inputMode, i.maxLength, i.placeholder].join('\n');
-  const isCode = (i) => /one-time-code/i.test(i.getAttribute('autocomplete')); // some sites mask it like a password (Firefox's property hides that)
+  // Some sites mask a one-time code like a password. The attribute, because Firefox's property hides that value.
+  const isCode = (i) => /one-time-code/i.test(i.getAttribute('autocomplete')) || /(^|[^a-zA-Z])t?otp|O(TP|tp)|2fa|2FA|mfa|M(FA|fa)/.test(`${i.name} ${i.id}`);
   const isPassword = (i) => !isCode(i) && (i.type === 'password' || (i.type === 'text' && passwords.get(i) === identity(i)));
   const loginFields = (loose) => {
     const root = document.activeElement?.closest('form') || document;

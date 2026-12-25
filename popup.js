@@ -198,7 +198,7 @@ async function start() {
   const problems = await loadVaults(s);
   vaultView();
   if (problems) status(problems);
-  if (!mode) refreshStale();
+  if (mode !== 'save') refreshStale(); // for a passkey too: it may have been made on another device
 }
 
 // 0.1/0.2 stored one account in flat keys. Move it into the accounts list; its cached vault is re-synced.

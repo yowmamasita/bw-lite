@@ -172,7 +172,7 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
   const same = username ? logins.filter((i) => i.username.toLowerCase() === lower) : logins.length === 1 ? logins : [];
   if (logins.some((i) => i.password === password && (!username || i.username.toLowerCase() === lower)) || (!username && !same.length && logins.length)) {
     // e.g. the right password after a wrong one that is still being offered
-    await forgetOffer(tabId);
+    await forgetOffer(tabId, undefined, true);
     chrome.tabs.sendMessage(tabId, { bwliteBar: false }, { frameId: 0 }).catch(() => {});
     return session.remove(key);
   }
@@ -208,13 +208,14 @@ async function offerSave(tabId, tab) {
   await session.set({ [`save:${key}`]: { ...p.offer, tabId, expires: Date.now() + 60e3 }, [`bar:${tabId}`]: key });
   chrome.tabs.sendMessage(tabId, { bwliteBar: key }, { frameId: 0 }).catch(() => session.remove(`save:${key}`));
 }
-// bar:<tabId> is the offer that tab's save bar shows. Its password goes with the bar, unless its window is open.
-async function forgetOffer(tabId, onlyIf = () => true) {
+// bar:<tabId> is the offer that tab's save bar shows. Its password goes with the bar, but not if its window is open, unless
+// `opened` (which closes that window).
+async function forgetOffer(tabId, onlyIf = () => true, opened = false) {
   const name = `bar:${tabId}`, { [name]: key } = await session.get(name);
   if (!key) return;
   const { [`save:${key}`]: offer } = await session.get(`save:${key}`);
   if (offer && !onlyIf(key, offer)) return;
-  await session.remove(offer?.opened ? name : [name, `save:${key}`]);
+  await session.remove(offer?.opened && !opened ? name : [name, `save:${key}`]);
 }
 chrome.tabs.onRemoved.addListener((tabId) => { session.remove(`pending:${tabId}`); forgetOffer(tabId); });
 
