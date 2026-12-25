@@ -96,7 +96,7 @@ const jwt = `x.${Buffer.from(JSON.stringify({ sub: 'user' })).toString('base64ur
 const oldFetch = globalThis.fetch;
 let savedBody;
 globalThis.fetch = async (_url, options) => (options.body && (savedBody = JSON.parse(options.body)), { ok: true, text: async () => JSON.stringify({ id: 'saved' }) });
-const rawUnknown = { id: 'raw', revisionDate: '1', type: 1, data: { opaque: 'keep' }, login: {} };
+const rawUnknown = { id: 'raw', revisionDate: '1', type: 1, data: '{"Name":"2.old"}', opaque: 'keep', login: {} };
 await bw.saveCipher({ server: 'https://vault.example', tokens: { access: jwt, expires: Date.now() + 60e3 } }, k,
   { id: 'raw', raw: rawUnknown, key: k, password: 'old', uris: [] },
   { name: 'Name', username: 'u', password: 'new', totp: '', notes: '', uris: [] });
@@ -155,7 +155,8 @@ await bw.saveCipher({ server: 'https://vault.example', tokens: { access: jwt, ex
   await assert.rejects(bw.login('https://vault.example', 'a@b.c', 'pw', 'd'), /new encryption \(V2\)/, 'updating BW Lite would not help');
 }
 globalThis.fetch = oldFetch;
-assert.deepEqual(savedBody.data, { opaque: 'keep' }, 'unknown cipher fields survive an edit');
+assert.equal(savedBody.opaque, 'keep', 'unknown cipher fields survive an edit');
+assert.ok(!('data' in savedBody), 'Bitwarden would store the old fields it sent in there instead of the edited ones');
 assert.equal(savedBody.lastKnownRevisionDate, '1', 'edits keep the revision captured by the form for optimistic concurrency');
 await assert.rejects(bw.saveCipher({ server: 'https://vault.example', tokens: { access: jwt, expires: Date.now() + 60e3 } }, k,
   { id: 'ro', raw: { edit: false }, key: k }, { name: 'x', username: '', password: '', totp: '', notes: '', uris: [] }), /read-only/i);
