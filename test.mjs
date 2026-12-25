@@ -365,11 +365,13 @@ const badTotpFill = await sendRuntime({ bwliteFillKey: 'b:b1' }, { tab: { id: 1 
 assert.equal(badTotpFill.password, 'p', 'bad TOTP does not suppress password fill');
 assert.equal(badTotpFill.code, null, 'bad TOTP is omitted from the clipboard payload');
 { // a sync that lands while the fill is being prepared
-  const set = localStore.set;
-  localStore.set = async (v) => {
-    localStore.set = set;
+  const get = sessionStore.get;
+  sessionStore.get = async (k) => {
+    const was = await get.call(sessionStore, k);
+    if (k !== 'b:key') return was;
+    sessionStore.get = get;
     await sessionStore.set({ 'b:list': JSON.stringify([{ id: 'b1', name: 'B', username: 'b', password: 'newer', uris: ['https://two.example'] }]) });
-    return localStore.set(v);
+    return was;
   };
   const page = { tab: { id: 1 }, url: 'https://two.example/login' };
   assert.equal(await sendRuntime({ bwliteFillKey: 'b:b1' }, page), null, 'a password replaced meanwhile is not filled');

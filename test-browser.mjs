@@ -13,9 +13,14 @@ import { join, resolve } from 'node:path';
 import * as bw from './bw.js';
 
 if (!process.env.CHROME && !process.env.FIREFOX) throw new Error('set CHROME and/or FIREFOX to a browser binary');
-if (process.env.CHROME && process.env.FIREFOX) { // each in its own process, at the same time
-  const codes = await Promise.all(['CHROME', 'FIREFOX'].map((other) => new Promise((done) =>
-    spawn(process.execPath, [import.meta.filename], { stdio: 'inherit', env: { ...process.env, [other]: '' } }).on('exit', done))));
+if (!process.env.PART) { // each browser and each half of the tests in its own process, at the same time
+  // (Firefox needs halves anyway: it drops the connection for good after 4096 commands.)
+  const runs = ['CHROME', 'FIREFOX'].filter((k) => process.env[k]).flatMap((k) => ['app', 'pages'].map((PART) => ({ CHROME: '', FIREFOX: '', [k]: process.env[k], PART })));
+  const children = [], stop = () => { for (const c of children) c.kill(); process.exit(1); };
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, stop);
+  const codes = await Promise.all(runs.map((env) => new Promise((done) => {
+    children.push(spawn(process.execPath, [import.meta.filename], { stdio: 'inherit', env: { ...process.env, ...env } }).on('exit', done));
+  })));
   process.exit(codes.every((c) => c === 0) ? 0 : 1);
 }
 const dir = await mkdtemp(join(tmpdir(), 'bwlite-browser-'));
@@ -88,6 +93,49 @@ async function vaultServer(q, r) {
 
 // --- fake sites ------------------------------------------------------------
 
+// Forms and what a login from the menu puts into them, by the rules above `refuses` in inpage.js: [name, form, steps, the
+// field to open the menu on, values]. U and P stand for the username and the password; a step is a click or [field, text].
+const FILL = [
+  ['login', `<input id=user name=username><input id=pw type=password name=password><button id=go>Sign in</button>`, [], '#user', { user: 'U', pw: 'P' }],
+  ['login, from the password field', `<input id=user name=username><input id=pw type=password name=password>`, [], '#pw', { user: 'U', pw: 'P' }],
+  ['remember me and a search field', `<input id=q type=search name=q><input id=user type=email name=email><input id=pw type=password name=password><input type=checkbox name=remember>`, [], '#user', { q: '', user: 'U', pw: 'P' }],
+  ['phone number', `<input id=user type=tel name=phone><input id=pw type=password name=password>`, [], '#user', { user: 'U', pw: 'P' }],
+  ['account number', `<input id=user name=kontonummer><input id=pw type=password name=password>`, [], '#user', { user: 'U', pw: 'P' }],
+  ['webauthn beside username', `<input id=user name=x1 autocomplete="username webauthn"><input id=nick name=x2><input id=pw type=password name=x3 autocomplete="current-password webauthn">`, [], '#user', { user: 'U', nick: '', pw: 'P' }],
+  ['no names at all', `<input id=user><input id=pw type=password>`, [], '#user', { user: 'U', pw: 'P' }],
+  ['company first', `<input id=company name=login_company><input id=user name=kunde><input id=pw type=password name=password>`, [], '#pw', { company: '', user: 'U', pw: 'P' }],
+  ['company last', `<input id=user name=account><input id=company name=login_company><input id=pw type=password name=password>`, [], '#pw', { user: 'U', company: '', pw: 'P' }],
+  ['email and tenant', `<input id=user type=email name=email><input id=tenant name=tenant_account><input id=pw type=password name=password>`, [], '#pw', { user: 'U', tenant: '', pw: 'P' }],
+  ['display name', `<input id=user type=email name=email><input id=nick name=display_name><input id=pw type=password name=password>`, [], '#pw', { user: 'U', nick: '', pw: 'P' }],
+  ['new-password against autofill, on the username', `<input id=user name=username autocomplete=new-password><input id=pw type=password name=password>`, [], '#pw', { user: 'U', pw: 'P' }],
+  ['new-password against autofill, on the password', `<input id=user name=username><input id=pw type=password name=password autocomplete=new-password>`, [], '#user', { user: 'U', pw: 'P' }],
+  ['a fixed username', `<input id=user name=username value=fixed readonly><input id=pw type=password name=password>`, [], '#pw', { user: 'fixed', pw: 'P' }],
+  // steps
+  ['username step', `<input id=user type=email name=email>`, [], '#user', { user: 'U' }],
+  ['password step', `<input id=pw type=password name=password>`, [], '#pw', { pw: 'P' }],
+  ['the password field became the email field', `<div id=box><input id=f type=password placeholder=Password><button type=button id=go onclick="box.innerHTML='<input id=f autocomplete=email placeholder=Email>'">Back</button></div>`, ['#f', '#go'], '#f', { f: 'U' }],
+  ['the password field became the username field', `<div id=box><input id=f name=credential type=password><button type=button id=go onclick="box.innerHTML='<input id=f name=credential autocomplete=username value=me>'">Back</button></div>`, ['#f', '#go'], '#f', { f: 'U' }],
+  // show password
+  ['shown', `<input id=user name=username><input id=pw type=password name=password><button type=button id=go onclick="pw.type='text'">Show</button>`, [['#pw', 'x'], '#go'], '#pw', { user: 'U', pw: 'P' }],
+  ['shown in another field', `<input id=user name=username><input id=pw type=password name=password><button type=button id=go onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;pw.replaceWith(n)">Show</button>`, [['#pw', 'x'], '#go'], '#user', { user: '', pw: 'x' }],
+  ['old one shown, same name', `<input id=old type=password name=current><button type=button id=go onclick="const n=old.cloneNode();n.type='text';n.value=old.value;old.replaceWith(n)">Show</button><input id=pw type=password name=password>`, [['#old', 'x'], '#go'], '#pw', { old: 'x', pw: '' }],
+  ['old one shown, another id', `<input id=old type=password name=currentPassword><button type=button id=go onclick="const n=old.cloneNode();n.type='text';n.id='seen';old.replaceWith(n)">Show</button><input id=pw type=password name=newPassword autocomplete=new-password>`, ['#go'], '#pw', { seen: '', pw: '' }],
+  ['old one shown, marked', `<input id=old type=password autocomplete=current-password><button type=button id=go onclick="const n=document.createElement('input');n.id='seen';n.autocomplete='current-password';old.replaceWith(n)">Show</button><input id=pw type=password autocomplete=new-password>`, ['#go'], '#pw', { seen: '', pw: '' }],
+  // new passwords
+  ['change', `<input id=old type=password name=old><input id=pw type=password name=new autocomplete=new-password><input id=again type=password name=again autocomplete=new-password>`, [], '#old', { old: 'P', pw: '', again: '' }],
+  ['registration', `<input id=user type=email name=email><input id=pw type=password name=password autocomplete=new-password><input id=again type=password name=confirm>`, [], '#user', { user: '', pw: '', again: '' }],
+  ['reset', `<input id=pw type=password name=new_password autocomplete=new-password>`, [], '#pw', { pw: '' }],
+  // codes
+  ['one-time-code', `<input id=pw type=password autocomplete=one-time-code>`, [], '#pw', { pw: '' }],
+  ['verification code', `<input id=pw type=password name=verificationCode>`, [], '#pw', { pw: '' }],
+  ['six digits', `<input id=pw type=password name=code inputmode=numeric maxlength=6><input type=checkbox name=remember>`, [], '#pw', { pw: '' }],
+  ['six digits after the username', `<input id=user name=username><input id=pw type=password name=pin inputmode=numeric maxlength=6>`, [], '#user', { user: '', pw: '' }],
+  ['six digits, for a PIN', `<input id=user name=username><input id=pw type=password name=pin inputmode=numeric maxlength=6>`, [], '#user', { user: 'U', pw: 'P' }, '2468'],
+  ['access code, for a PIN', `<input id=pw type=password name=access_code autocomplete=current-password inputmode=numeric maxlength=8>`, [], '#pw', { pw: 'P' }, '2468'],
+];
+
+const APPS = ['login', 'username step', 'password step', 'shown', 'registration', 'six digits']; // also without a <form>
+
 const PAGES = {
   '/login': `<form method=post action=/welcome><input name=search type=search><input id=user name=username><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
   '/welcome': `<h1>Welcome</h1><button id=any>Anything</button>`,
@@ -115,42 +163,26 @@ const PAGES = {
   '/disabled': `<form method=post action=/welcome><input id=who name=username value=bob@fixed disabled><input type=password id=old><input type=password id=pw><button id=go>Change</button></form>`,
   '/hiddenname': `<form method=post action=/welcome><input name=username autocomplete=username value=bob@fixed style="display:none"><input type=password id=old><input type=password id=pw><button id=go>Change</button></form>`,
   '/namelast': `<form method=post action=/welcome><input type=password id=old><input type=password id=pw><input name=username autocomplete=username value=bob@fixed style="display:none"><button id=go>Change</button></form>`,
-  '/company': `<form method=post action=/welcome><input id=acct name=account><input id=company name=login_company><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
-  '/tenant': `<form method=post action=/welcome><input id=acct type=email name=email><input id=company name=tenant_account><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
   '/swap3': `<form method=post action=/welcome><input id=acct name=account><input id=pw type=password name=password><button type=button id=show onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;pw.replaceWith(n)">Show</button><button id=go>Sign in</button></form>`,
-  '/swapstep': `<form method=post action=/welcome><input id=pw type=password name=password><button type=button id=show onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;pw.replaceWith(n)">Show</button><button id=go>Sign in</button></form>`,
   '/chosen': `<form method=post action=/welcome><input name=username value=someone@else readonly><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
   '/mailotp': `<form method=post action=/newpw><input id=user name=email_otp><button id=go>Next</button></form>`,
   '/newpw': `<form method=post action=/welcome><input id=pw type=password autocomplete=new-password><input id=again type=password autocomplete=new-password><button id=go>Save</button></form>`,
   '/chosenshow': `<form method=post action=/welcome><input name=username value=m1 readonly><input id=pw type=password name=password><button type=button id=show onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;pw.replaceWith(n)">Show</button><button id=go>Sign in</button></form>`,
   '/showold': `<form method=post action=/welcome><input id=user name=username><input id=old type=password name=current><button type=button id=show onclick="const n=old.cloneNode();n.type='text';n.value=old.value;old.replaceWith(n)">Show</button><input id=pw type=password name=password><button id=go>Change</button></form>`,
-  '/bare': `<div id=box><input type=password><button id=go onclick="history.pushState(0,'','/back');box.innerHTML='<input autocomplete=username>'">Next</button></div>`,
-  '/credential': `<div id=box><input type=password name=credential id=c><button id=go onclick="box.innerHTML='<input name=credential id=c autocomplete=username value=me>'">Back</button></div>`,
   '/hiddenplain': `<form method=post action=/welcome><input type=hidden name=username value=bob@fixed><input type=password id=old><input type=password id=pw><button id=go>Change</button></form>`,
   '/signupcode': `<form method=post action=/welcome><input id=mail type=email name=email><input id=code name=email_otp><input id=pw type=password name=password><button id=go>Sign up</button></form>`,
   '/autosubmit': `<form method=post action=/welcome><input name=username value=m1 readonly><input id=pw type=password name=password oninput="this.form.requestSubmit()"></form>`,
-  '/reused': `<div id=box><input id=field type=password placeholder=Password><button type=button id=go onclick="box.innerHTML='<input id=field type=text autocomplete=email placeholder=Email>'">Back</button></div>`,
-  '/bareold': `<form method=post action=/welcome><input type=password autocomplete=current-password id=a><button type=button id=show onclick="const n=document.createElement('input');n.autocomplete='current-password';n.value=a.value;a.replaceWith(n)">Show</button><input id=pw type=password autocomplete=new-password><button id=go>Change</button></form>`,
   '/step2show': `<form method=post action=/welcome><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><button id=go>Sign in</button></form>`,
-  '/nofill': `<form method=post action=/welcome><input id=user name=username autocomplete=new-password><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
-  '/otherid': `<form method=post action=/welcome><input id=current type=password name=currentPassword><button type=button id=show onclick="const c=document.getElementById('current'),n=c.cloneNode();n.type='text';n.id='currentVisible';n.value=c.value;c.replaceWith(n)">Show</button><input id=pw type=password name=newPassword autocomplete=new-password><button id=go>Change</button></form>`,
-  '/verify': `<form method=post action=/welcome><input id=pw type=password name=verificationCode inputmode=numeric maxlength=6><button id=go>Verify</button></form>`,
   '/register': `<form method=post action=/welcome><input id=mail type=email name=email><input id=nick name=user_name><input id=pw type=password name=password><input id=again type=password name=confirm><button id=go>Register</button></form>`,
   '/starred': `<form method=post action=/welcome><input name=email value="l***@step.example" readonly><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
   '/barenew': `<form method=post action=/welcome><input type=password><button type=button id=show onclick="const p=this.form.querySelector('input'),n=document.createElement('input');n.value=p.value;p.replaceWith(n)">Show</button><input id=pw type=password autocomplete=new-password><input id=again type=password autocomplete=new-password><button id=go>Change</button></form>`,
-  '/justcode': `<form method=post action=/welcome><input id=pw type=password name=code inputmode=numeric maxlength=6><button id=go>Verify</button></form>`,
   '/register2': `<form method=post action=/welcome><input id=mail type=email name=email><input id=nick name=login><input id=pw type=password name=password><input id=again type=password name=confirm><button id=go>Register</button></form>`,
   '/barenew1': `<form method=post action=/welcome><input type=password><button type=button id=show onclick="const p=this.form.querySelector('input'),n=document.createElement('input');n.value=p.value;p.replaceWith(n)">Show</button><input id=pw type=password autocomplete=new-password><button id=go>Change</button></form>`,
-  '/remember': `<form method=post action=/welcome><input id=pw type=password name=code inputmode=numeric maxlength=6><input type=checkbox name=remember><button id=go>Verify</button></form>`,
-  '/halfmarked': `<form method=post action=/welcome><input id=user type=email name=email><input id=pw type=password name=password autocomplete=new-password><input id=again type=password name=confirm><button id=go>Register</button></form>`,
-  '/accesspin': `<form method=post action=/welcome><input id=pw type=password name=access_code autocomplete=current-password inputmode=numeric maxlength=8><button id=go>Sign in</button></form>`,
-  '/appcode': `<div><input id=pw type=password name=code inputmode=numeric maxlength=6><button id=go type=button>Verify</button></div>`,
-  '/onenew': `<form method=post action=/welcome><input id=pw type=password name=new_password autocomplete=new-password><button id=go>Reset</button></form>`,
-  '/company2': `<form method=post action=/welcome><input id=company name=login_company><input id=acct name=kunde><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
   '/recovery': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.type='text';pw.name='recovery_code';pw.value='';this.id='verify'">Next</button>`,
   '/swap2': `<form method=post action=/welcome><input id=user type=email name=email><input id=pw type=password name=user[password]><button type=button id=show onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;pw.replaceWith(n)">Show</button><button id=go>Sign in</button></form>`,
   '/swap': `<form method=post action=/welcome><input id=user type=email name=email><input id=pw type=password name=password><button type=button id=show onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;n.placeholder='Visible';pw.replaceWith(n)">Show</button><button id=go>Sign in</button></form>`,
   '/reset': `<form method=post action=/welcome><input type=email id=user><input type=password id=pw autocomplete=new-password><input type=password id=again><button id=go formnovalidate>Cancel</button></form>`,
+  ...Object.fromEntries(FILL.flatMap(([, form], n) => [[`/fill${n}`, `<form onsubmit="return false">${form}</form>`], [`/fillapp${n}`, `<div>${form}</div>`]])),
   '/honeypot': `<form><input name=username id=user><input name=email style="position:absolute;left:-9999px" id=trap><input name=x tabindex=-1 id=trap2><input type=password id=pw></form>`,
   '/decoy': `<form><input id=user name=username><input id=pw type=password></form><style>bwlite-menu{opacity:0 !important}</style>`,
 };
@@ -171,25 +203,33 @@ const siteHttp = http.createServer(site), siteHttps = https.createServer(tls, si
 const VAULT = `http://vault.example:${await listen(vaultHttp)}`, insecure = await listen(siteHttp), secure = await listen(siteHttps);
 const url = (host, path = '/login') => `https://${host}.example:${secure}${path}`;
 const plainUrl = (host, path = '/login') => `http://${host}.example:${insecure}${path}`;
-const HOSTS = ['vault', 'site', 'login.site', 'app.site', 'other', 'plain', 'new', 'step', 'show', 'spa', 'never', 'pk', 'frames', 'multi', 'hidden', 'steam', 'locked', 'reprompt', 'once', 'twin', 'mixed', 'sole', 'path', 'many', 'edit'].map((h) => `${h}.example`);
+const HOSTS = ['fill', 'vault', 'site', 'login.site', 'app.site', 'other', 'plain', 'new', 'step', 'show', 'spa', 'never', 'pk', 'frames', 'multi', 'hidden', 'steam', 'locked', 'reprompt', 'once', 'twin', 'mixed', 'sole', 'path', 'many', 'edit'].map((h) => `${h}.example`);
 
 // --- browsers: open(url), pages(), and per page eval(fn, ...args), click(selector), type(text), press(key), close() -----------------
 
+// A browser that never answers fails its test instead of stopping the run.
+const answered = (method, params, answer) => {
+  let timer;
+  return Promise.race([answer, new Promise((_, fail) => { timer = setTimeout(() => fail(new Error(`no answer to ${method} ${JSON.stringify(params).slice(0, 200)}`)), 30e3); })]).finally(() => clearTimeout(timer));
+};
 const call = (fn, args) => `(${fn})(...${JSON.stringify(args)})`;
 const KEYS = { Enter: ['Enter', 13, '\r', '\uE007'], Escape: ['Escape', 27, undefined, '\uE00C'], Tab: ['Tab', 9, undefined, '\uE004'] };
 // where to click: the middle of the element, scrolled into view
 const center = (s) => { const e = document.querySelector(s); if (!e) throw new Error(`no ${s}`); e.scrollIntoView({ block: 'nearest' }); const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; };
 
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => process.exit(1));
+const withUs = (p) => (process.on('exit', () => p.kill('SIGKILL')), p); // a run that is stopped takes its browser along
+
 async function chrome(bin, profile) {
-  const p = spawn(bin, [...(process.env.HEADFUL ? [] : ['--headless=new']), '--remote-debugging-pipe', '--enable-unsafe-extension-debugging', '--no-first-run', '--no-sandbox', '--password-store=basic', '--use-mock-keychain', '--disable-background-networking', '--disable-component-update',
+  const p = withUs(spawn(bin, [...(process.env.HEADFUL ? [] : ['--headless=new']), '--remote-debugging-pipe', '--enable-unsafe-extension-debugging', '--no-first-run', '--no-sandbox', '--password-store=basic', '--use-mock-keychain', '--disable-background-networking', '--disable-component-update',
     '--ignore-certificate-errors', '--host-resolver-rules=MAP *.example 127.0.0.1', '--disable-features=HttpsUpgrades,HttpsFirstBalancedMode', '--window-size=1000,800',
-    `--user-data-dir=${profile}`, 'about:blank'], { stdio: ['ignore', 'ignore', process.env.DEBUG ? 'inherit' : 'ignore', 'pipe', 'pipe'] });
+    `--user-data-dir=${profile}`, 'about:blank'], { stdio: ['ignore', 'ignore', process.env.DEBUG ? 'inherit' : 'ignore', 'pipe', 'pipe'] }));
   let n = 0, buffer = '';
   const waiting = new Map(), sessions = new Map();
-  const send = (method, params = {}, sessionId) => new Promise((done, fail) => {
+  const send = (method, params = {}, sessionId) => answered(method, params, new Promise((done, fail) => {
     waiting.set(++n, { done, fail, method, sessionId });
     p.stdio[3].write(`${JSON.stringify({ id: n, method, params, sessionId })}\0`);
-  });
+  }));
   p.stdio[4].setEncoding('utf8').on('data', (d) => {
     const parts = (buffer + d).split('\0');
     buffer = parts.pop();
@@ -265,7 +305,7 @@ async function firefox(bin, profile) {
     'datareporting.policy.dataSubmissionEnabled': false, 'browser.aboutwelcome.enabled': false, 'dom.security.https_first': false, 'extensions.webextensions.remote': true,
     'xpinstall.signatures.required': false, 'app.update.enabled': false, 'dom.disable_open_during_load': false, 'remote.prefs.recommended': true,
   }).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});\n`).join(''));
-  const p = spawn(bin, [...(process.env.HEADFUL ? [] : ['--headless']), '--no-remote', '--profile', profile, '--remote-debugging-port=0', '--remote-allow-system-access'], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1' } });
+  const p = withUs(spawn(bin, [...(process.env.HEADFUL ? [] : ['--headless']), '--no-remote', '--profile', profile, '--remote-debugging-port=0', '--remote-allow-system-access'], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1' } }));
   const endpoint = await new Promise((done, fail) => {
     let s = '';
     p.stderr.on('data', (d) => { s += d; if (process.env.DEBUG) process.stderr.write(d); const m = s.match(/WebDriver BiDi listening on (ws:\S+)/); if (m) done(m[1]); });
@@ -275,13 +315,14 @@ async function firefox(bin, profile) {
   await new Promise((done, fail) => { ws.onopen = done; ws.onerror = fail; });
   let n = 0;
   const waiting = new Map();
+  const send = (method, params = {}) => answered(method, params, new Promise((done, fail) => { waiting.set(++n, { done, fail, method }); ws.send(JSON.stringify({ id: n, method, params })); }));
   ws.onmessage = ({ data }) => {
     const m = JSON.parse(data), w = waiting.get(m.id);
     if (!w) return;
     waiting.delete(m.id);
     m.type === 'error' ? w.fail(new Error(`${w.method}: ${m.message}`)) : w.done(m.result);
   };
-  const send = (method, params = {}) => new Promise((done, fail) => { waiting.set(++n, { done, fail, method }); ws.send(JSON.stringify({ id: n, method, params })); });
+  ws.onclose = () => { for (const w of waiting.values()) w.fail(new Error(`Firefox closed the connection after ${n} commands`)); };
   await send('session.new', { capabilities: { alwaysMatch: { acceptInsecureCerts: true } } });
   await send('webExtension.install', { extensionData: { type: 'path', path: resolve('dist/firefox') } });
   const attach = (context) => {
@@ -318,7 +359,8 @@ async function firefox(bin, profile) {
     return attach((await until('the extension tab', async () => (await tree()).find((c) => !before.has(c.context) && c.url === u))).context);
   };
   return {
-    name: 'Firefox', inChrome, base: `moz-extension://${uuid}/`,
+    name: 'Firefox', inChrome,
+base: `moz-extension://${uuid}/`,
     async open(u) {
       if (u.startsWith('moz-extension:')) return openExtension(u);
       const { context } = await send('browsingContext.create', { type: 'tab' }); await send('browsingContext.navigate', { context, url: u, wait: 'complete' }); return attach(context); },
@@ -380,7 +422,8 @@ const toolbarPopup = async (page) => {
 const noteCopies = (page) => page.eval(() => { window.copied = []; navigator.clipboard.writeText = async (t) => { window.copied.push(t); }; });
 
 const tests = [];
-const test = (name, fn, only) => tests.push({ name, fn, only });
+let part = 'app'; // or 'pages': what pages do and get, from their forms to the save offers
+const test = (name, fn, only) => tests.push({ name, fn, only, part });
 
 // --- tests: they run in order and share the browser and the two vaults ----------------
 
@@ -688,6 +731,7 @@ test('an update names its login, asks when there are several, and never replaces
   await p.close(); await s.close();
 });
 
+part = 'pages';
 test('a PIN finished after pressing Show is saved whole', async () => {
   const p = await visit(url('step', '/show'));
   await p.click('#user'); await p.type('pinned');
@@ -885,16 +929,6 @@ test('a sign-up form: the email is the username, not the display name', async ()
   await p.close();
 });
 
-for (const page of ['/company', '/company2', '/tenant']) test(`a company field beside the account is not the username: ${page.slice(1)}`, async () => {
-  const p = await visit(url('site', page));
-  const popup = await toolbarPopup(p);
-  await button(popup, 'Fill');
-  await gone(popup);
-  assert.deepEqual([await value(p, '#company'), await value(p, '#pw')], ['', 'pw-ben']);
-  assert.notEqual(await value(p, '#acct'), '');
-  await p.close();
-}, 'Chrome');
-
 for (const page of ['/fixed', '/disabled', '/hiddenname', '/namelast', '/hiddenplain']) test(`a change-password form for someone else updates nobody: ${page.slice(1)}`, async () => {
   const p = await visit(url('multi', page)); // names bob@fixed; the old password is m1's
   for (const [id, v] of [['#old', 'pw-m1'], ['#pw', 'pw-new']]) { await p.click(id); await p.type(v); }
@@ -949,53 +983,6 @@ test('an old password that was shown in another field does not widen the update'
   await p.close();
 });
 
-test('a username step after a nameless password field gets the username', async () => {
-  const p = await visit(url('site', '/bare'));
-  await p.click('input'); await p.type('pw-typed');
-  await p.press('Escape');
-  await p.click('#go');
-  await p.click('input'); await p.type('b');
-  const popup = await toolbarPopup(p);
-  await button(popup, 'Fill');
-  await gone(popup);
-  assert.ok(!['', 'b', 'pw-ben'].includes(await value(p, 'input')));
-  await p.close();
-}, 'Chrome');
-
-test('a username field that takes the place of a password field does not get the password', async () => {
-  const p = await visit(url('site', '/credential'));
-  await p.click('#c');
-  await p.press('Escape');
-  await p.click('#go');
-  const popup = await toolbarPopup(p);
-  await button(popup, 'Fill');
-  await gone(popup);
-  assert.ok(!['', 'me', 'pw-ben'].includes(await value(p, '#c')));
-  await p.close();
-}, 'Chrome');
-
-test('an email field that reuses the id of the password field gets the username', async () => {
-  const p = await visit(url('site', '/reused'));
-  await p.click('#field');
-  await p.press('Escape');
-  await p.click('#go');
-  const popup = await toolbarPopup(p);
-  await button(popup, 'Fill');
-  await gone(popup);
-  assert.ok(!['', 'pw-ben'].includes(await value(p, '#field')));
-  await p.close();
-}, 'Chrome');
-
-test('Fill keeps out of the new password when the current one was shown in a field without a name', async () => {
-  const p = await visit(url('site', '/bareold'));
-  await p.click('#show');
-  const popup = await toolbarPopup(p);
-  await button(popup, 'Fill');
-  await gone(popup);
-  assert.deepEqual([await value(p, 'input'), await value(p, '#pw')], ['pw-ben', '']);
-  await p.close();
-}, 'Chrome');
-
 test('a look at the password with Show does not lose the offer of a two-step login', async () => {
   const p = await visit(url('step', '/step1'));
   await p.click('#user'); await p.type('look@step.example');
@@ -1016,35 +1003,6 @@ test('a look at the password with Show does not lose the offer of a two-step log
   await gone(w);
   await p.close();
 });
-
-test('a username field marked new-password against autofill still gets the username', async () => {
-  const p = await visit(url('site', '/nofill'));
-  const popup = await toolbarPopup(p);
-  await button(popup, 'Fill');
-  await gone(popup);
-  assert.equal(await value(p, '#pw'), 'pw-ben');
-  assert.ok(!['', 'pw-ben'].includes(await value(p, '#user')));
-  await p.close();
-}, 'Chrome');
-
-test('Fill keeps out of the new password when the current one was shown in a field with another id', async () => {
-  const p = await visit(url('site', '/otherid'));
-  await p.click('#show');
-  const popup = await toolbarPopup(p);
-  await button(popup, 'Fill');
-  await gone(popup);
-  assert.deepEqual([await value(p, '#currentVisible'), await value(p, '#pw')], ['pw-ben', '']);
-  await p.close();
-}, 'Chrome');
-
-for (const page of ['/verify', '/justcode', '/remember', '/halfmarked', '/appcode', '/onenew']) test(`a verification code or new password field does not get the password: ${page.slice(1)}`, async () => {
-  const p = await visit(url('site', page));
-  const popup = await toolbarPopup(p);
-  await button(popup, 'Fill');
-  await sleep(500);
-  assert.equal(await value(p, '#pw'), '');
-  await popup.close(); await p.close();
-}, 'Chrome');
 
 test('a shown current password without any name: no fill into the new one, and it is no username', async () => {
   const p = await visit(url('site', '/barenew'));
@@ -1124,25 +1082,50 @@ test('a masked email on the password step does not replace the one typed before'
   await p.close();
 });
 
-test('a PIN called a code but marked as the current password is filled', async () => {
-  const p = await visit(url('site', '/accesspin'));
-  const popup = await toolbarPopup(p);
-  await button(popup, 'Fill');
-  await gone(popup);
-  assert.equal(await value(p, '#pw'), 'pw-ben');
-  await p.close();
-}, 'Chrome');
-
-test('no menu on a registration, where nothing would be filled', async () => {
-  const p = await visit(url('multi', '/halfmarked'));
-  await p.click('#user');
-  await sleep(500);
-  assert.equal(await has(p, 'bwlite-menu'), false);
-  await p.close();
-  const q = await visit(url('multi')); // as it is on a login form
-  await q.click('#user');
-  await until('the menu', () => has(q, 'bwlite-menu'));
-  await q.close();
+test('what a login fills, form by form', async () => {
+  const id = await addCipher(ben, { name: 'Fill', username: 'filler', password: 'pw-letters', uris: ['https://fill.example'] });
+  const s = await popupTab(), p = await visit(url('fill', '/plain')), wrong = [];
+  const sync = async (pw) => { await button(s, 'sync'); await until('the sync', async () => JSON.stringify(await storage(s, 'session')).includes(pw)); };
+  let now = 'pw-letters';
+  await sync(now);
+  await p.front();
+  for (const [n, [name, , steps, on, expected, pw = 'pw-letters']] of FILL.entries()) {
+    if (pw !== now) {
+      const c = ben.ciphers.get(id);
+      c.login.password = await bw.encrypt(pw, ben.key);
+      c.revisionDate = revision();
+      await sync(now = pw);
+      await p.front();
+    }
+    for (const kind of APPS.includes(name) ? ['fill', 'fillapp'] : ['fill']) {
+      await p.eval((to) => { location.href = to; }, `/${kind}${n}`);
+      await waitAt(p, `/${kind}${n}`);
+      for (const step of steps) {
+        await p.click([step].flat()[0]);
+        if (Array.isArray(step)) await p.type(step[1]);
+        await p.press('Escape');
+      }
+      await p.eval(() => document.activeElement.blur());
+      await p.click(on);
+      const want = JSON.stringify(Object.fromEntries(Object.entries(expected).map(([k, v]) => [k, { U: 'filler', P: pw }[v] ?? v])));
+      const got = () => p.eval((ids) => JSON.stringify(Object.fromEntries(ids.map((x) => [x, document.getElementById(x).value]))), Object.keys(expected));
+      const fills = /"(filler|pw-letters|2468)"/.test(want);
+      const opened = await p.eval(async (ms) => { // where nothing is filled there may be no menu
+        const end = Date.now() + ms;
+        while (!document.querySelector('bwlite-menu') && Date.now() < end) await new Promise((r) => { setTimeout(r, 10); });
+        return !!document.querySelector('bwlite-menu');
+      }, fills ? 1500 : 100);
+      if (opened) await clickInMenu(p);
+      for (let k = 0; k < (fills ? 60 : 1) && await got() !== want; k++) await sleep(25);
+      if (!fills) await sleep(75);
+      if (await got() !== want) wrong.push(`${name} (${kind}): ${await got()} instead of ${want}`);
+    }
+  }
+  ben.ciphers.delete(id);
+  await button(s, 'sync');
+  await until('the login to be gone', async () => !JSON.stringify(await storage(s, 'session')).includes('filler'));
+  await p.close(); await s.close();
+  assert.deepEqual(wrong, []);
 });
 
 test('a page that submits as soon as it is filled gets no offer', async () => {
@@ -1152,18 +1135,6 @@ test('a page that submits as soon as it is filled gets no offer', async () => {
   await waitAt(p, '/welcome');
   await sleep(300);
   assert.equal(await has(p, 'bwlite-save'), false);
-  await p.close();
-}, 'Chrome');
-
-test('Fill puts the old password into its field, also when that was shown', async () => {
-  const p = await visit(url('site', '/showold'));
-  await p.click('#old'); await p.type('x');
-  await p.press('Escape');
-  await p.click('#show');
-  const popup = await toolbarPopup(p);
-  await button(popup, 'Fill');
-  await gone(popup);
-  assert.deepEqual([await value(p, '#old'), await value(p, '#pw')], ['pw-ben', '']);
   await p.close();
 }, 'Chrome');
 
@@ -1214,19 +1185,6 @@ test('an update names the login that is left when the first one is gone', async 
   await gone(w);
   await p.close(); await s.close();
 });
-
-test('a shown and corrected password field is filled as one', async () => {
-  const p = await visit(url('site', '/swapstep'));
-  await p.click('#pw'); await p.type('wrng');
-  await p.press('Escape');
-  await p.click('#show');
-  await p.eval(() => { document.getElementById('pw').value = 'other'; });
-  const popup = await toolbarPopup(p);
-  await button(popup, 'Fill');
-  await gone(popup);
-  assert.equal(await value(p, '#pw'), 'pw-ben');
-  await p.close();
-}, 'Chrome');
 
 for (const code of ['654321', 'AB12CD']) test(`a code sent by email is not a username: ${code}`, async () => {
   const p = await visit(url('step', '/mailotp'));
@@ -1448,23 +1406,23 @@ test('a password field with a code-like name is still a password', async () => {
 });
 
 test('a wrong password on offer is dropped once the right one is used, or the page is left', async () => {
-  const s = await popupTab(), p = await visit(url('new', '/retry'));
+  const s = await popupTab(), p = await visit(url('multi', '/retry'));
   const kept = async () => Object.keys(await storage(s, 'session')).filter((k) => /^(save|bar):/.test(k)).length;
-  await submitLogin(p, 'newbie', 'pw-wrong');
+  await submitLogin(p, 'm1', 'pw-wrong');
   await bar(p);
-  await submitLogin(p, 'newbie', 'pw-newer');
+  await submitLogin(p, 'm1', 'pw-m1');
   await until('the bar to go', async () => !await has(p, 'bwlite-save'));
   await until('the wrong password to be forgotten', async () => !await kept());
-  await submitLogin(p, 'newbie', 'pw-wrong');
+  await submitLogin(p, 'm1', 'pw-wrong');
   await bar(p);
   const w = await reviewSave(p); // also when it is being reviewed, and another wrong one came after it
   await p.front();
-  await submitLogin(p, 'newbie', 'pw-wrong-too');
+  await submitLogin(p, 'm1', 'pw-wrong-too');
   await bar(p);
-  await submitLogin(p, 'newbie', 'pw-newer');
+  await submitLogin(p, 'm1', 'pw-m1');
   await gone(w);
   await until('the wrong password to be forgotten', async () => !await kept());
-  await submitLogin(p, 'newbie', 'pw-wrong');
+  await submitLogin(p, 'm1', 'pw-wrong');
   await bar(p);
   assert.equal(await kept(), 2);
   await p.eval(() => { location.href = '/welcome'; }); // gone before anyone could read it: a redirect after signing in
@@ -1525,6 +1483,7 @@ test('the save bar can be dismissed', async () => {
   await until('it to go with the tab', async () => !(await kept()).length);
   await s.close();
 });
+part = 'app';
 
 // --- passkeys
 
@@ -2482,9 +2441,9 @@ let failed = 0;
 const began = Date.now(), [launch, bin] = process.env.CHROME ? [chrome, process.env.CHROME] : [firefox, process.env.FIREFOX];
 const profile = await mkdtemp(join(dir, 'profile-'));
 b = await launch(bin, profile);
-for (const { name, fn, only } of tests) {
+for (const { name, fn, only, part: of } of tests) {
   const setup = /^log in|^add a second/.test(name); // everything after needs the vaults
-  if ((only && only !== b.name) || (process.env.ONLY && !name.includes(process.env.ONLY) && !setup)) continue;
+  if ((only && only !== b.name) || (of !== process.env.PART && !setup) || (process.env.ONLY && !name.includes(process.env.ONLY) && !setup)) continue;
   const t0 = Date.now();
   try {
     await fn();
@@ -2498,7 +2457,7 @@ for (const { name, fn, only } of tests) {
   }
 }
 await b.quit();
-console.log(`${b.name}: ${failed ? `${failed} failed` : 'all passed'} in ${((Date.now() - began) / 1000).toFixed(1)} s`);
+console.log(`${b.name}, ${process.env.PART}: ${failed ? `${failed} failed` : 'all passed'} in ${((Date.now() - began) / 1000).toFixed(1)} s`);
 if (coverage) await writeFile(process.env.COVERAGE, JSON.stringify(coverage));
 await rm(dir, { recursive: true, force: true, maxRetries: 5 });
 process.exit(failed ? 1 : 0);

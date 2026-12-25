@@ -7,7 +7,7 @@ if (!globalThis.bwliteFill) {
   const visible = (i, reading) => {
     const fixed = i.disabled || i.readOnly;
     if (reading && (fixed || i.type === 'hidden') && /[*•●…]/.test(i.value)) return false; // a***@example.com says nothing
-    if (reading && i.value && i.getAttribute('autocomplete') === 'username') return true;
+    if (reading && i.value && /\busername\b/i.test(i.getAttribute('autocomplete'))) return true;
     if (fixed ? !reading || i.type === 'password' : i.tabIndex === -1) return false;
     const r = i.getBoundingClientRect();
     return r.width > 0 && r.right + scrollX > 0 && r.bottom + scrollY > 0 && getComputedStyle(i).visibility !== 'hidden'; // page, not viewport: scrolled-off fields are real
@@ -19,22 +19,20 @@ if (!globalThis.bwliteFill) {
   // Password fields, so one switched to text by a "show password" button still counts. A page may also reuse the element
   // for something else (the code of the next step), which changes more than its type.
   const passwords = new WeakMap(), submitted = new WeakMap(); // the latter: field -> password sent
-  const identity = (i) => [i.name, i.id, i.autocomplete, i.inputMode, i.maxLength, i.placeholder].join('\n');
-  // Some sites mask a one-time code like a password. The attribute, because Firefox's property hides that value.
+  const kind = (i) => i.getAttribute('autocomplete') || ''; // Firefox's property hides values it does not know
+  const identity = (i) => [i.name, i.id, kind(i), i.inputMode, i.maxLength, i.placeholder].join('\n');
+  // Some sites mask a one-time code like a password.
   const isCode = (i) => {
-    const kind = i.getAttribute('autocomplete') || '', name = `${i.name} ${i.id}`;
-    return /one-time-code/i.test(kind) || (!/password/i.test(kind) && !/passw|pwd/i.test(name) && /(^|[^a-zA-Z])t?otp|O(TP|tp)|2fa|2FA|mfa|M(FA|fa)/.test(name))
-      || (!/current-password/i.test(kind) && !/passw|pwd/i.test(name) && /(verif[a-z]*|auth[a-z]*|security|recovery|backup|sms|login)[-_]?code|verification|two[-_]?factor/i.test(name))
-      // just "code": a few digits, alone in its form
-      || (i.type === 'password' && !/current-password/i.test(kind) && /(^|[^a-z])code$/i.test(i.name || i.id) && i.inputMode === 'numeric' && i.maxLength > 3 && i.maxLength < 9
-        && (i.form || document).querySelectorAll('input:not([type=hidden], [type=checkbox], [type=radio], [type=submit], [type=button])').length === 1);
+    const name = `${i.name} ${i.id}`;
+    return /one-time-code/i.test(kind(i)) || (!/password/i.test(kind(i)) && !/passw|pwd/i.test(name) && /(^|[^a-zA-Z])t?otp|O(TP|tp)|2fa|2FA|mfa|M(FA|fa)/.test(name))
+      || (!/current-password/i.test(kind(i)) && !/passw|pwd/i.test(name) && /(verif[a-z]*|auth[a-z]*|security|recovery|backup|sms|login)[-_]?code|verification|two[-_]?factor/i.test(name));
   };
   // "Show password" changes the type, or puts another field in its place that says what it is or has the same telling name.
   // Any other name proves nothing: the next step may use it for the username.
   const secrets = new Set(), names = (i) => [i.name, i.id].filter((n) => /pass|pwd|secret|pin|old|current|new/i.test(n)); // telling names of password fields seen here
-  const isPassword = (i) => !isCode(i) && (i.type === 'password' || (i.type === 'text' && (passwords.get(i) === identity(i)
-    || /current-password/i.test(i.getAttribute('autocomplete')) // not new-password: sites put that on any field to keep the browser from filling it
-    || (names(i).some((n) => secrets.has(n)) && !/user|mail/i.test(i.getAttribute('autocomplete'))))));
+  const certain = (i) => i.type === 'password' || (i.type === 'text' && passwords.get(i) === identity(i)); // the others only may be one
+  const isPassword = (i) => !isCode(i) && (certain(i) || (i.type === 'text' && (/current-password/i.test(kind(i)) // not new-password: sites put that on any field to keep the browser from filling it
+    || (names(i).some((n) => secrets.has(n)) && !/user|mail/i.test(kind(i))))));
   // Other digits in an unmasked field that already sent a password: a second PIN or the next step's code, nobody can tell.
   // (Longer ones are the same PIN, sent early by the click on "show password".)
   const unclear = (i) => i.type === 'text' && submitted.has(i) && !i.value.startsWith(submitted.get(i)) && /^\d{4,10}$/.test(i.value);
@@ -44,17 +42,17 @@ if (!globalThis.bwliteFill) {
     const root = document.activeElement?.closest('form') || document;
     const all = [...root.querySelectorAll('input')].filter((i) => visible(i, reading));
     for (const i of all) if (i.type === 'password') (passwords.set(i, identity(i)), names(i).forEach((n) => secrets.add(n)));
-    const isName = (i) => i.type === 'email' || /user|mail|login/i.test(i.autocomplete + i.name + i.id);
+    const isName = (i) => i.type === 'email' || /user|mail|login/i.test(kind(i) + i.name + i.id);
     const shown = (i) => i.type === 'text' && !isCode(i) && !isName(i);
     let fields = all.filter((i) => isPassword(i) || (shown(i) && typed.has(i.value)));
     // one put in its place that says nothing: it has the text sent at that click, or more
     if (!fields.length && sent) fields = all.filter((i) => shown(i) && i.value.startsWith(sent)).slice(0, 1);
     const pw = fields[0];
     const texts = (pw ? all.slice(0, all.indexOf(pw)) : all).filter((i) => ['text', 'email', 'tel', reading && 'hidden'].includes(i.type) && !fields.includes(i)
-      && !(isCode(i) && (/one-time-code/i.test(i.getAttribute('autocomplete')) || !/user|mail/i.test(i.name + i.id))));
+      && !(isCode(i) && (/one-time-code/i.test(kind(i)) || !/user|mail/i.test(i.name + i.id))));
     const named = texts.find(isName);
     // the last one before the password, but a display name is not the username where another field clearly is
-    const marked = (i) => i.getAttribute('autocomplete') === 'username', clear = (i) => i.type === 'email' || /mail|username|userid/i.test(i.autocomplete + i.name + i.id) || /user[-_](name|id)$|(^|[^a-z])(user|login)\]?$/i.test(i.name || i.id);
+    const marked = (i) => /\busername\b/i.test(kind(i)), clear = (i) => i.type === 'email' || /mail|username|userid/i.test(kind(i) + i.name + i.id) || /user[-_](name|id)$|(^|[^a-z])(user|login)\]?$/i.test(i.name || i.id);
     const likely = (i) => [i.name, i.id].some((n) => /(^|[^a-z])(user|login|account)\]?$/i.test(n));
     const last = (test) => texts.findLast((i) => test(i) && !isCode(i)); // a code only where there is nothing else
     const user = pw ? last(marked) || (reading && all.find((i) => marked(i) && i.value)) || last(clear) || last(likely) || last(() => true) || texts.at(-1)
@@ -62,15 +60,21 @@ if (!globalThis.bwliteFill) {
     return { fields, user, pw, guess: !pw && user !== named };
   };
 
-  const nameless = (i) => i.type === 'text' && !i.name && !i.id && !i.autocomplete; // maybe a password that Show put there
-  // A form for a new password: nothing saved belongs there. Some login forms are marked as one, too, to keep the browser from filling them.
-  const asksNew = (user, pw, fields) => /new-password/i.test(pw?.getAttribute('autocomplete'))
-    && (fields.length > 1 || (user && nameless(user)) || /new[-_]?pass/i.test(`${pw.name} ${pw.id}`));
+  const nameless = (i) => i.type === 'text' && !i.name && !i.id && !kind(i); // maybe a password that Show put there
+  // What is filled (the table in test-browser.mjs has a page for each case):
+  // - The password goes into the first password field of the form, also when "show password" made it a text field.
+  // - Nothing where another field only may be a password: this one could be the new one, or the username the old one.
+  // - Nothing into a form for a new password. Some login forms are marked as one, too, to keep the browser from filling them.
+  // - Nothing where the password can't fit: too long, or letters where only digits go. That is a field for a code.
+  // - The username never beside a password that isn't its own.
+  const refuses = (user, pw, fields) => fields.some((i) => !certain(i)) || (/new-password/i.test(pw && kind(pw))
+    && (fields.length > 1 || (user && nameless(user)) || /new[-_]?pass/i.test(`${pw.name} ${pw.id}`)));
+  const fits = (i, v) => (i.maxLength < 0 || v.length <= i.maxLength) && !(i.inputMode === 'numeric' && /\D/.test(v));
   const ours = new WeakMap(); // field -> what was filled there
   let filling = false; // the fill focuses the fields; that must not reopen the menu under them
   globalThis.bwliteFill = (username, password, code) => {
     const { user, pw, fields } = loginFields(true);
-    if (asksNew(user, pw, fields)) return false;
+    if (refuses(user, pw, fields) || (pw && password && !fits(pw, password))) return false;
     if (pw?.value && !password && ours.get(pw) !== pw.value) return false; // its username beside another login's password
     let filled = false;
     const set = (el, v) => {
@@ -120,7 +124,9 @@ if (!globalThis.bwliteFill) {
         if (cs.opacity !== '1' || cs.visibility !== 'visible' || document.elementFromPoint(e.clientX, e.clientY) !== menu) return closeMenu();
         closeMenu();
         const c = await chrome.runtime.sendMessage({ bwliteFillKey: l.k }).catch(() => null);
-        if (c) bwliteFill(c.username, c.password, c.code);
+        if (!c || !bwliteFill(c.username, c.password, c.code)) return;
+        const [a, ...id] = l.k.split(':');
+        chrome.runtime.sendMessage({ bwliteUsed: { a, id: id.join(':') } }).catch(() => {});
       });
     }
     root.addEventListener('mousedown', (e) => e.preventDefault()); // keep focus in the field so the click lands
@@ -130,7 +136,7 @@ if (!globalThis.bwliteFill) {
     if (filling || f === menuFor) return;
     closeMenu();
     const { user, pw, fields } = loginFields(false);
-    if ((f !== user && f !== pw) || asksNew(user, pw, fields) || f.autocomplete === 'new-password') return;
+    if ((f !== user && f !== pw) || refuses(user, pw, fields) || kind(f) === 'new-password') return;
     const ask = asked;
     const logins = await chrome.runtime.sendMessage({ bwliteMenu: true }).catch(() => null);
     if (logins?.length && document.activeElement === f && asked === ask) showMenu(f, logins);
@@ -159,7 +165,7 @@ if (!globalThis.bwliteFill) {
     if (unfinished) return send({ username: pws.length ? '' : user?.value.trim() || '', password: '', guess, unfinished });
     // a password filled from the vault is saved already, whoever's it is
     // (and a nameless field before a new one may be the old one, shown)
-    const unsure = pws.some(unclear) || (!!user && nameless(user) && (pws.length > 1 || /new-password/i.test(pws[0]?.getAttribute('autocomplete')))) || fromVault.has(pws.at(-1)?.value);
+    const unsure = pws.some(unclear) || (!!user && nameless(user) && (pws.length > 1 || /new-password/i.test(pws[0] && kind(pws[0])))) || fromVault.has(pws.at(-1)?.value);
     if (!unsure) for (const i of pws) submitted.set(i, i.value);
     if (pws.length) sent = pws.at(-1).value;
     const username = user && !(isCode(user) && (pws.length ? /^\d+$/.test(user.value) : !user.value.includes('@'))) ? user.value.trim() : '';

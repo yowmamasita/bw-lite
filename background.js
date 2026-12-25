@@ -403,7 +403,6 @@ async function fillFromMenu(k, sender) {
   const item = v.items.find((i) => `${i.a}:${i.id}` === k);
   if (!item || item.reprompt || !http(sender.url) || !bw.matches(item, sender.url, v.equiv.get(item.a))) return null;
   const open = await stillOpen(item);
-  if (!await markUsed(item)) return null;
   const code = item.totp ? (await bw.totp(item.totp).catch(() => null))?.code || null : null;
   if (!await open()) return null;
   return { username: item.username, password: item.password, code };
