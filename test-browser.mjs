@@ -193,6 +193,8 @@ const PAGES = {
   '/forgotswap': `<form method=post action=/welcome><input id=user name=username><input id=pw type=password name=password><button type=button id=show onclick="const n=pw.cloneNode();n.type=pw.type==='text'?'password':'text';n.value=pw.value;pw.replaceWith(n)">Show</button><a id=forgot href=/plain>Forgot password?</a><button id=go>Sign in</button></form>`,
   '/redraw': `<div id=app><input id=user name=username><input id=pw type=password name=password><button type=button id=go onclick="const n=pw.cloneNode();n.value=pw.value;n.disabled=true;pw.replaceWith(n);setTimeout(()=>location.assign('/welcome'),100)">Sign in</button></div>`,
   '/hides': `<div id=app><input id=user name=username><input id=pw type=password name=password><button type=button id=go onclick="pw.type='hidden';setTimeout(()=>location.assign('/welcome'),100)">Sign in</button></div>`,
+  '/kennwort': `<input id=user name=username><input id=secret type=password name=kennwort autocomplete=current-password><button id=show onclick="secret.type='text'">Show</button><button id=go onclick="window.n?history.pushState(0,'','/home'):(window.n=1);secret.value=''">Sign in</button>`,
+  '/kennwortcode': `<input id=user name=username><input id=secret type=password name=kennwort autocomplete=current-password><button id=show onclick="secret.type='text'">Show</button><button id=go onclick="window.n?history.pushState(0,'','/home'):(window.n=1);secret.value='';secret.autocomplete='one-time-code'">Sign in</button>`,
   '/shownrename': `<input id=user name=username><input id=secret name=password type=password><button id=show onclick="secret.type='text'">Show</button><button id=go onclick="secret.name='code';secret.value='';this.id='verify'">Next</button>`,
   '/saveout': `<form method=post action=/welcome><input id=old type=password name=current_password><input id=pw type=password name=new_password minlength=8 required><button id=go>Save</button><button type=button id=out onclick="this.form.submit()">Save and sign out</button></form>`,
   '/step2help': `<form method=post action=/welcome><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><a id=help href=/plain target=_blank>Need help?</a><button id=go>Sign in</button></form>`,
@@ -1329,6 +1331,27 @@ for (const [page, mail] of [['/mfaemail', '#mail'], ['/verifyemail', '#verificat
   await button(w, 'Not now');
   await gone(w);
   await p.close();
+});
+
+for (const [page, offered] of [['/kennwort', true], ['/kennwortcode', false]]) test(`a second try in a shown field marked as the password ${offered ? 'is offered' : 'is not, once it is marked for a code'}`, async () => {
+  const s = await popupTab(), p = await visit(url('step', page));
+  await p.click('#user'); await p.type('marked');
+  await p.click('#secret'); await p.type('pw-bad');
+  await p.press('Escape');
+  await p.click('#show');
+  await p.click('#go');
+  await until('the empty field', async () => (await value(p, '#secret')) === '');
+  await p.click('#secret'); await p.type('pw-second');
+  await p.press('Escape');
+  await p.click('#go');
+  if (offered) {
+    await bar(p);
+    await until('the second one', async () => JSON.stringify(await storage(s, 'session')).includes('pw-second'));
+  } else {
+    await sleep(300);
+    assert.ok(!JSON.stringify(await storage(s, 'session')).includes('pw-second'));
+  }
+  await p.close(); await s.close();
 });
 
 test('a password corrected with Show after the page emptied the field is offered', async () => {
