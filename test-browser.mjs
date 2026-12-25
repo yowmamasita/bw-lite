@@ -57,12 +57,17 @@ const decrypted = (user) => bw.decryptVault({ profile: { privateKey: user.privat
 const jwt = (email) => `x.${Buffer.from(JSON.stringify({ sub: email })).toString('base64url')}.x`;
 const body = async (q) => { let s = ''; for await (const c of q) s += c; return s; };
 
+// Bitwarden also keeps an item's fields in one JSON string, `data`. It sends that along, and one that comes back is stored
+// instead of the fields beside it.
+const inData = ({ name, notes, login, fields, passwordHistory }) => ({ name, notes, login, fields, passwordHistory });
+const withData = (c) => ({ ...c, data: JSON.stringify(inData(c)) });
+
 async function vaultServer(q, r) {
   const text = await body(q), path = new URL(q.url, 'http://x').pathname;
   const send = (status, j) => { r.writeHead(status, { 'Content-Type': 'application/json' }); r.end(j === undefined ? '' : JSON.stringify(j)); };
   server.log.push(`${q.method} ${path}`);
   const snapshot = path === '/api/sync' && users.get(JSON.parse(Buffer.from((q.headers.authorization || '').split('.')[1] || 'e30', 'base64url')).sub);
-  const synced = snapshot && { profile: { privateKey: snapshot.privateKey, organizations: snapshot.orgs }, ciphers: structuredClone([...snapshot.ciphers.values()]), domains: snapshot.domains };
+  const synced = snapshot && { profile: { privateKey: snapshot.privateKey, organizations: snapshot.orgs }, ciphers: structuredClone([...snapshot.ciphers.values()].map(withData)), domains: snapshot.domains };
   await server.delay?.(path);
   const failure = server.fail?.(path);
   if (failure) return send(failure.status, failure.body || {});
@@ -86,10 +91,11 @@ async function vaultServer(q, r) {
   if (stored && j.lastKnownRevisionDate !== stored.revisionDate) { // what Vaultwarden and Bitwarden answer
     return send(400, { message: 'The client copy of this cipher is out of date. Resync the client and try again.' });
   }
-  const cipher = { edit: true, viewPassword: true, deletedDate: null, ...stored, ...j, id: id || crypto.randomUUID(), revisionDate: revision() };
+  const cipher = { edit: true, viewPassword: true, deletedDate: null, ...stored, ...j, ...(j.data ? JSON.parse(j.data) : inData(j)), id: id || crypto.randomUUID(), revisionDate: revision() };
+  delete cipher.data;
   user.ciphers.set(cipher.id, cipher);
   await server.after?.(path);
-  return send(200, cipher);
+  return send(200, withData(cipher));
 }
 
 // --- fake sites ------------------------------------------------------------

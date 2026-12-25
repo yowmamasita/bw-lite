@@ -240,6 +240,7 @@ export async function saveCipher(s, userKey, item, v) {
   // one passkey per login, as in the official clients: saving one replaces the old
   if (v.passkey) c.login.fido2Credentials = [{
     ...Object.fromEntries(await Promise.all(PASSKEY_FIELDS.map(async (k) => [k, await e(v.passkey[k])]))), creationDate: v.passkey.creationDate }];
+  delete c.data; // the same fields once more, as Bitwarden sent them: it would store these instead of the edited ones
   delete c.login.uri; // legacy single-URI field; the server would append it to uris
   if (c.attachments) c.attachments2 = Object.fromEntries(c.attachments.map((a) => [a.id, { fileName: a.fileName, key: a.key }]));
   delete c.attachments;
