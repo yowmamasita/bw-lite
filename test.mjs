@@ -542,6 +542,25 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
   await send('', 'new-pw', 'real-pw');
   assert.deepEqual(pending().choices.map((c) => c.username), ['alice', 'bob'], 'or it is asked');
   await sessionStore.remove('pending:13');
+  await sessionStore.set({ 'm:list': JSON.stringify([{ id: 'm1', name: 'M', username: 'alice', password: 'real-pw', uris: ['https://two.example'] },
+    { id: 'm2', name: 'M', username: 'bob', password: 'outdated', uris: ['https://two.example'] }]) });
+  await send('bob', 'new-pw', 'real-pw');
+  assert.equal(pending(), undefined, "bob's old password is saved for alice only: neither is updated");
+  await sessionStore.remove('pending:13');
+  await send('carol', 'twice', 'twice');
+  assert.deepEqual([pending().kind, pending().username], ['add', 'carol'], 'a new password typed twice is no old one');
+  await sessionStore.remove('pending:13');
+  // a redirect page's bar goes away after the next username was already sent
+  await send('typo', 'pw-typo');
+  await moved();
+  const gone = sessionStore.data.get('bar:13');
+  await new Promise((r) => setTimeout(r, 5));
+  await send('alice', '');
+  await sendRuntime({ bwliteSaveDrop: gone, left: true }, { tab: { id: 13 }, frameId: 0, url: 'https://two.example/login' });
+  assert.deepEqual([sessionStore.data.get('pending:13').username, pending()], ['alice', undefined], 'a newer sign-in is not replaced by the old offer');
+  assert.deepEqual(offers(), []);
+  await sessionStore.remove('pending:13');
+  await sessionStore.remove('pending:13');
   await sessionStore.set({ 'm:list': JSON.stringify([{ id: 'm1', name: 'M', username: 'alice', password: '1234', uris: ['https://two.example'] }]) });
   await send('alice', 'words-now');
   await send('alice', '123456');

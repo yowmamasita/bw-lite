@@ -118,7 +118,7 @@ if (!globalThis.bwliteFill) {
     const { all, user, guess } = loginFields(true);
     const fields = all.filter(isPassword), pws = fields.filter((i) => i.value);
     // a button on a change-password form that isn't filled in yet, or whose repeated password differs (Cancel, Show)
-    if (pws.length > 1 && (pws.length < fields.length || (pws.length > 2 && pws.at(-1).value !== pws.at(-2).value))) return;
+    if (pws.length && (pws.length < fields.length || (pws.length > 2 && pws.at(-1).value !== pws.at(-2).value))) return;
     const unsure = pws.some(unclear);
     if (!unsure) for (const i of pws) submitted.set(i, i.value);
     const username = user?.value.trim() || '';

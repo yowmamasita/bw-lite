@@ -197,7 +197,7 @@ async function start() {
   if (mode === 'save' && (!accounts.length || !unlocked().length)) return closeSave();
   if (!accounts.length) return loginView();
   if (!unlocked().length) return unlockView();
-  const problems = await loadVaults(s);
+  const problems = await loadVaults(await session.get(null)); // not s: another window may have synced since
   vaultView();
   if (problems) status(problems);
   if (mode !== 'save') refreshStale(); // for a passkey too: it may have been made on another device
@@ -269,7 +269,7 @@ async function loadVaults(s = {}) {
 }
 
 async function loadAccount(a, s) {
-  if (acct(a.id) !== a || !keys[a.id]) return;
+  if (acct(a.id) !== a || !keys[a.id] || lists[a.id]) return; // another window's sync may have brought the list already
   const cachedKey = s[`${a.id}:key`];
   if (s[`${a.id}:list`] && keyBytes(cachedKey) && bw.b64(keys[a.id]) === cachedKey) {
     try {
@@ -864,7 +864,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   let other = false; // another window changed a list
   for (const [k, v] of Object.entries(changes)) {
     const id = k.endsWith(':list') && k.slice(0, -5);
-    if (!id || !keys[id] || !lists[id] || !v.newValue || v.newValue === JSON.stringify(lists[id])) continue;
+    if (!id || !keys[id] || !v.newValue || v.newValue === JSON.stringify(lists[id])) continue;
     try { const list = JSON.parse(v.newValue); if (validList(list)) (lists[id] = list, other = true); } catch {}
   }
   if (other) refreshView();
@@ -953,7 +953,11 @@ function passkeyView() {
     // a non-empty allow list stays a restriction even when all its entries are of an unknown type
     const rows = mine.filter((m) => !o.allowCredentials?.length || allow.has(m.id)).map(({ i, p }) =>
       pkRow(p.userName || i.username || '(no username)', `${i.name}${multi ? ` · ${acct(i.a)?.label}` : ''}`,
-        action('Use', true, async () => (i.reprompt ? repromptView(i, () => sign(i, p)) : sign(i, p)))));
+        action('Use', true, async () => (i.reprompt ? repromptView(i, async (now) => {
+          const current = now.passkeys?.find((x) => x.credentialId === p.credentialId);
+          if (!current) throw new Error('This passkey was changed or deleted meanwhile');
+          return sign(now, current);
+        }) : sign(i, p)))));
     async function sign(i, p) {
       const result = await bw.passkeyGet(p, o, origin);
       if (!await authorized(i.a)) return answer(CANCEL);

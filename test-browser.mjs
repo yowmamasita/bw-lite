@@ -108,6 +108,7 @@ const PAGES = {
   '/embed': `<iframe id=f src="/child" width=600 height=300></iframe><script>onmessage=(e)=>e.data==='in'&&history.pushState(0,'','/home')</script>`,
   '/spa': `<div id=app><input id=user name=username><input id=pw type=password><button id=go onclick="history.pushState(0,'','/home');app.remove()">Sign in</button></div>`,
   '/change': `<form method=post action=/welcome><input type=password id=old><input type=password id=pw autocomplete=new-password><input type=password id=again><button id=go>Change</button></form>`,
+  '/reset': `<form method=post action=/welcome><input type=email id=user><input type=password id=pw autocomplete=new-password><input type=password id=again><button id=go formnovalidate>Cancel</button></form>`,
   '/honeypot': `<form><input name=username id=user><input name=email style="position:absolute;left:-9999px" id=trap><input name=x tabindex=-1 id=trap2><input type=password id=pw></form>`,
   '/decoy': `<form><input id=user name=username><input id=pw type=password></form><style>bwlite-menu{opacity:0 !important}</style>`,
 };
@@ -766,6 +767,40 @@ test('leaving a half-filled change-password form offers nothing', async () => {
   await p.close();
 });
 
+test('leaving a half-filled password reset offers nothing', async () => {
+  const p = await visit(url('multi', '/reset'));
+  await p.click('#user'); await p.type('m1');
+  await p.click('#pw'); await p.type('pw-ha');
+  await p.press('Escape');
+  await p.click('#go');
+  await waitAt(p, '/welcome');
+  await sleep(300);
+  assert.equal(await has(p, 'bwlite-save'), false);
+  await p.close();
+});
+
+test('a popup opened during a sync shows the synced list', async () => {
+  const q = await popupTab();
+  // hold the state lock, as a sync in another window does, until the new popup waits for it
+  await q.eval(() => { navigator.locks.request('bwlite:state', () => new Promise((r) => { window.release = r; })); });
+  await until('the lock', () => q.eval(() => !!window.release));
+  const p = await b.open(`${b.base}popup.html`);
+  await until('the popup to wait', () => q.eval(async () => (await navigator.locks.query()).pending.length > 0));
+  const old = await q.eval(async () => {
+    const all = await chrome.storage.session.get(null), k = Object.keys(all).find((x) => x.endsWith(':list') && JSON.parse(all[x]).length);
+    const list = JSON.parse(all[k]);
+    list[0].name = 'Synced just now';
+    await chrome.storage.session.set({ [k]: JSON.stringify(list) });
+    window.release();
+    return [k, all[k]];
+  });
+  await until('the list', () => p.eval(() => !!document.getElementById('search')));
+  await p.eval(() => { const x = document.getElementById('search'); x.value = 'synced just'; x.dispatchEvent(new Event('input')); });
+  await shows(p, 'Synced just now');
+  await q.eval(([k, v]) => chrome.storage.session.set({ [k]: v }), old);
+  await p.close(); await q.close();
+});
+
 test('a re-prompt copies what a sync brought meanwhile', async () => {
   const id = await addCipher(ben, { name: 'Renewed', username: 'renewed', password: 'pw-stale', uris: [], reprompt: 1 });
   const p = await popupTab(), q = await popupTab();
@@ -1135,6 +1170,28 @@ test('passkey: a login with a master password re-prompt asks for it', async () =
   await button(w, 'Continue');
   assert.equal((await answer(p)).id, made.id);
   await p.close();
+});
+
+test('passkey: one removed while its re-prompt is open does not sign', async () => {
+  const s = await popupTab(), p = await visit(url('pk', '/plain'));
+  const w = await nextWindow('#pk=', () => start(p, GET));
+  await button(w, 'Use');
+  await shows(w, 'Master password for');
+  const old = await s.eval(async () => {
+    const all = await chrome.storage.session.get(null);
+    const [k, v] = Object.entries(all).find(([k, v]) => k.endsWith(':list') && JSON.parse(v).some((i) => i.passkeys && i.reprompt));
+    await chrome.storage.session.set({ [k]: JSON.stringify(JSON.parse(v).map((i) => (i.passkeys && i.reprompt ? { ...i, passkeys: undefined } : i))) });
+    return [k, v];
+  });
+  await sleep(100);
+  await form(w, { 'Master password': 'master one' });
+  await button(w, 'Continue');
+  await shows(w, 'This passkey was changed or deleted meanwhile');
+  assert.equal(await p.eval(() => window.answer), null);
+  await button(w, 'Cancel');
+  await gone(w);
+  await s.eval(([k, v]) => chrome.storage.session.set({ [k]: v }), old);
+  await p.close(); await s.close();
 });
 
 // --- the popup's own views

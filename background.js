@@ -177,8 +177,9 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
   const logins = forSite(v, url);
   const lower = username.toLowerCase();
   // A change-password form names its login by the old password. Without that or a username it could be any login's.
-  const changed = current ? logins.filter((i) => i.password === current) : [], named = (list) => list.filter((i) => username && i.username.toLowerCase() === lower);
-  const same = named(changed).length ? named(changed) : changed.length ? changed : named(logins);
+  const changing = current && current !== password; // and not a new password typed twice
+  const same = logins.filter((i) => (username || changing) && (!username || i.username.toLowerCase() === lower) && (!changing || i.password === current));
+  if (changing && !same.length) return unclear(); // an old password that isn't saved for whoever the form names
   if (logins.some((i) => i.password === password && (!username || i.username.toLowerCase() === lower)) || (!username && !same.length && logins.length)) {
     // e.g. the right password after a wrong one that is still being offered
     await dropOffers(tabId);
@@ -242,7 +243,7 @@ async function forgetOffer(tabId, onlyIf = () => true) {
 // passed through (a redirect after signing in), so that offer waits for the next page.
 async function barGone(tabId, key, left) {
   const saved = `save:${key}`, name = `pending:${tabId}`, s = await session.get([saved, name]), offer = s[saved];
-  if (left && offer?.tabId === tabId && !offer.opened && !s[name]?.offer && Date.now() - (offer.expires - 60e3) < 3000) {
+  if (left && offer?.tabId === tabId && !offer.opened && !s[name]?.offer && !(s[name]?.at > offer.expires - 60e3) && Date.now() - (offer.expires - 60e3) < 3000) {
     const { tabId: _, expires, ...rest } = offer;
     await session.set({ [name]: { at: Date.now(), username: '', url: offer.origin, origin: offer.origin, offer: rest } });
   }
