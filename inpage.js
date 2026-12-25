@@ -24,10 +24,10 @@ if (!globalThis.bwliteFill) {
   const isCode = (i) => {
     const kind = i.getAttribute('autocomplete') || '', name = `${i.name} ${i.id}`;
     return /one-time-code/i.test(kind) || (!/password/i.test(kind) && !/passw|pwd/i.test(name) && /(^|[^a-zA-Z])t?otp|O(TP|tp)|2fa|2FA|mfa|M(FA|fa)/.test(name))
-      || (!/passw|pwd/i.test(name) && /(verif[a-z]*|auth[a-z]*|security|recovery|backup|sms|login)[-_]?code|verification|two[-_]?factor/i.test(name))
+      || (!/current-password/i.test(kind) && !/passw|pwd/i.test(name) && /(verif[a-z]*|auth[a-z]*|security|recovery|backup|sms|login)[-_]?code|verification|two[-_]?factor/i.test(name))
       // just "code": a few digits, alone in its form
-      || (i.type === 'password' && /(^|[^a-z])code$/i.test(i.name || i.id) && i.inputMode === 'numeric' && i.maxLength > 3 && i.maxLength < 9
-        && i.form?.querySelectorAll('input:not([type=hidden], [type=checkbox], [type=radio], [type=submit], [type=button])').length === 1);
+      || (i.type === 'password' && !/current-password/i.test(kind) && /(^|[^a-z])code$/i.test(i.name || i.id) && i.inputMode === 'numeric' && i.maxLength > 3 && i.maxLength < 9
+        && (i.form || document).querySelectorAll('input:not([type=hidden], [type=checkbox], [type=radio], [type=submit], [type=button])').length === 1);
   };
   // "Show password" changes the type, or puts another field in its place that says what it is or has the same telling name.
   // Any other name proves nothing: the next step may use it for the username.
@@ -63,12 +63,14 @@ if (!globalThis.bwliteFill) {
   };
 
   const nameless = (i) => i.type === 'text' && !i.name && !i.id && !i.autocomplete; // maybe a password that Show put there
+  // A form for a new password: nothing saved belongs there. Some login forms are marked as one, too, to keep the browser from filling them.
+  const asksNew = (user, pw, fields) => /new-password/i.test(pw?.getAttribute('autocomplete'))
+    && (fields.length > 1 || (user && nameless(user)) || /new[-_]?pass/i.test(`${pw.name} ${pw.id}`));
   const ours = new WeakMap(); // field -> what was filled there
   let filling = false; // the fill focuses the fields; that must not reopen the menu under them
   globalThis.bwliteFill = (username, password, code) => {
     const { user, pw, fields } = loginFields(true);
-    // it asks for a new password; on a login form some sites say so too, to keep the browser from filling it
-    if (/new-password/i.test(pw?.getAttribute('autocomplete')) && (fields.length > 1 || (user && nameless(user)))) return false;
+    if (asksNew(user, pw, fields)) return false;
     if (pw?.value && !password && ours.get(pw) !== pw.value) return false; // its username beside another login's password
     let filled = false;
     const set = (el, v) => {
@@ -127,8 +129,8 @@ if (!globalThis.bwliteFill) {
   async function maybeShow(f) {
     if (filling || f === menuFor) return;
     closeMenu();
-    const { user, pw } = loginFields(false);
-    if ((f !== user && f !== pw) || f.autocomplete === 'new-password') return;
+    const { user, pw, fields } = loginFields(false);
+    if ((f !== user && f !== pw) || asksNew(user, pw, fields) || f.autocomplete === 'new-password') return;
     const ask = asked;
     const logins = await chrome.runtime.sendMessage({ bwliteMenu: true }).catch(() => null);
     if (logins?.length && document.activeElement === f && asked === ask) showMenu(f, logins);

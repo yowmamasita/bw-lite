@@ -143,6 +143,9 @@ const PAGES = {
   '/barenew1': `<form method=post action=/welcome><input type=password><button type=button id=show onclick="const p=this.form.querySelector('input'),n=document.createElement('input');n.value=p.value;p.replaceWith(n)">Show</button><input id=pw type=password autocomplete=new-password><button id=go>Change</button></form>`,
   '/remember': `<form method=post action=/welcome><input id=pw type=password name=code inputmode=numeric maxlength=6><input type=checkbox name=remember><button id=go>Verify</button></form>`,
   '/halfmarked': `<form method=post action=/welcome><input id=user type=email name=email><input id=pw type=password name=password autocomplete=new-password><input id=again type=password name=confirm><button id=go>Register</button></form>`,
+  '/accesspin': `<form method=post action=/welcome><input id=pw type=password name=access_code autocomplete=current-password inputmode=numeric maxlength=8><button id=go>Sign in</button></form>`,
+  '/appcode': `<div><input id=pw type=password name=code inputmode=numeric maxlength=6><button id=go type=button>Verify</button></div>`,
+  '/onenew': `<form method=post action=/welcome><input id=pw type=password name=new_password autocomplete=new-password><button id=go>Reset</button></form>`,
   '/company2': `<form method=post action=/welcome><input id=company name=login_company><input id=acct name=kunde><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
   '/recovery': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.type='text';pw.name='recovery_code';pw.value='';this.id='verify'">Next</button>`,
   '/swap2': `<form method=post action=/welcome><input id=user type=email name=email><input id=pw type=password name=user[password]><button type=button id=show onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;pw.replaceWith(n)">Show</button><button id=go>Sign in</button></form>`,
@@ -1033,7 +1036,7 @@ test('Fill keeps out of the new password when the current one was shown in a fie
   await p.close();
 }, 'Chrome');
 
-for (const page of ['/verify', '/justcode', '/remember', '/halfmarked']) test(`a verification code or new password field does not get the password: ${page.slice(1)}`, async () => {
+for (const page of ['/verify', '/justcode', '/remember', '/halfmarked', '/appcode', '/onenew']) test(`a verification code or new password field does not get the password: ${page.slice(1)}`, async () => {
   const p = await visit(url('site', page));
   const popup = await toolbarPopup(p);
   await button(popup, 'Fill');
@@ -1118,6 +1121,27 @@ test('a masked email on the password step does not replace the one typed before'
   await button(w, 'Not now');
   await gone(w);
   await p.close();
+});
+
+test('a PIN called a code but marked as the current password is filled', async () => {
+  const p = await visit(url('site', '/accesspin'));
+  const popup = await toolbarPopup(p);
+  await button(popup, 'Fill');
+  await gone(popup);
+  assert.equal(await value(p, '#pw'), 'pw-ben');
+  await p.close();
+}, 'Chrome');
+
+test('no menu on a registration, where nothing would be filled', async () => {
+  const p = await visit(url('multi', '/halfmarked'));
+  await p.click('#user');
+  await sleep(500);
+  assert.equal(await has(p, 'bwlite-menu'), false);
+  await p.close();
+  const q = await visit(url('multi')); // as it is on a login form
+  await q.click('#user');
+  await until('the menu', () => has(q, 'bwlite-menu'));
+  await q.close();
 });
 
 test('a page that submits as soon as it is filled gets no offer', async () => {
