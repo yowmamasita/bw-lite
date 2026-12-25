@@ -94,11 +94,10 @@ async function build() {
   return (state = { accounts, used, neverSave, items, open, equiv, rank });
 }
 const forSite = (v, url) => bw.forSite(v.items, url, (i) => v.equiv.get(i.a), v.rank, v.used);
-const markUsed = (i, version = null) => {
+const markUsed = (i) => {
   const job = usedWrite.catch(() => {}).then(async () => {
-    if (version !== null && version !== stateVersion) return false;
     const { accounts = [], used = {} } = await local.get(['accounts', 'used']);
-    if (!accounts.some((a) => a?.id === i.a) || (version !== null && version !== stateVersion)) return false;
+    if (!accounts.some((a) => a?.id === i.a)) return false;
     await local.set({ used: { ...(used && typeof used === 'object' ? used : {}), [`${i.a}:${i.id}`]: Date.now() } });
     return true;
   });
@@ -128,65 +127,168 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 chrome.action.setBadgeBackgroundColor({ color: '#555' });
 
+// A check that this login's vault stays open with the same key and no sync changed or removed the login.
+async function stillOpen(item) {
+  const name = `${item.a}:key`, { [name]: key } = await session.get(name), was = JSON.stringify(item);
+  return async () => !!key && (await session.get(name))[name] === key
+    && JSON.stringify((await vault()).items.find((i) => i.a === item.a && i.id === item.id)) === was;
+}
+
 // --- autofill shortcut (Ctrl/Cmd+Shift+L): the top login, as the popup's highlighted Fill -------------
 
 chrome.commands.onCommand.addListener(async (command, tab) => {
   if (command !== 'autofill' || !http(tab?.url)) return;
   const v = await vault();
-  const version = stateVersion;
-  const [item] = forSite(v, tab.url).filter((i) => !i.reprompt); // re-prompt logins need the master password, in the popup
-  if (!item) return chrome.action.openPopup().catch(() => {}); // locked or nothing saved: show why
-  if (version !== stateVersion) return;
+  const items = forSite(v, tab.url).filter((i) => !i.reprompt); // re-prompt logins need the master password, in the popup
+  if (!items.length) return chrome.action.openPopup().catch(() => {}); // locked or nothing saved: show why
+  const [item] = items;
+  // it only holds a passkey: the next login may be someone else's, so ask in the popup
+  if (!item.password && item.passkeys && items.length > 1) return chrome.action.openPopup().catch(() => {});
+  const open = await stillOpen(item);
   const code = item.totp ? (await bw.totp(item.totp).catch(() => null))?.code || null : null;
-  if (await fillTab(tab.id, item, v.equiv.get(item.a), code, async () => version === stateVersion) && version === stateVersion) await markUsed(item, version);
+  if (await fillTab(tab.id, item, v.equiv.get(item.a), code, open)) await markUsed(item);
 });
 
 // --- save offers: remembered per tab when a login is submitted, offered once the page has moved on -----------
 
 // session storage pending:<tabId> -> { at, username, url, origin, offer? }: the service worker is stopped when idle,
 // often between the two steps of a two-step login
-async function submitted(tabId, url, credentials) {
+// What is offered (the table in test.mjs has a row for each case); anything else is offered nothing:
+// - A click that only showed or hid the password is no submission.
+// - The latest submission counts. One that is unfinished or unclear takes back what an earlier one would have offered;
+//   an offer that is on the screen already is the user's to answer, except that an unclear or newer one replaces it.
+// - Who: the username sent along, or the one of the step before (60 s, same site). Once a password was sent it is forgotten,
+//   as the next one may be a second try or, from an account chooser, someone else's; unless that one is the same or goes on from it.
+// - Old and new password together: only logins with that old password, and that username if there is one, can be updated.
+// - A password saved already is not offered, nor one BW Lite filled in. With no username beside it that means saved for any login of the site.
+// - Digits are taken for a one-time code once any password was sent, or where the saved one is no PIN.
+// One at a time and before the navigation they cause: each one builds on what the last left behind.
+let submitting = Promise.resolve();
+const digits = (s) => /^\d+$/.test(s);
+async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, credentials) {
   if (!credentials || typeof credentials !== 'object') return;
-  let { username, password } = credentials;
+  let { username, password, href, guess, unsure, unfinished, onlyShown, old: current } = credentials;
   if (!Number.isInteger(tabId) || !http(url) || typeof username !== 'string' || typeof password !== 'string') return;
   let page;
   try { page = new URL(url); } catch { return; }
   const now = Date.now(), origin = page.origin, key = `pending:${tabId}`;
   const { [key]: old } = await session.get(key);
   const prev = old && now - old.at <= 60e3 && old.origin === origin ? old : null;
-  if (!password) return session.set({ [key]: { at: now, username, url, origin } }); // username step of a two-step login
-  username ||= prev?.username || '';
-  const version = stateVersion;
+  // Not sent after all: what follows may go on from it, but it is not offered. Unless the same one was sent before.
+  if (onlyShown) return prev?.offer && !prev.again ? session.set({ [key]: { ...prev, shown: true } }) : undefined;
+  // Unclear whose or what this password is: offer nothing rather than the wrong thing.
+  // a password was sent a moment ago, also on another address of the site
+  const sent = !!(old && now - old.at <= 60e3 && (old.offer || old.sent) && bw.baseDomain(new URL(old.origin).hostname) === bw.baseDomain(page.hostname));
+  const unclear = async () => { await dropOffers(tabId); await session.set({ [key]: { at: now, username: '', url, origin, unsure: true, sent: sent || !!password } }); };
+  const changing = current && current !== password; // and not a new password typed twice
+  // typed on after a click on "show password", or all the same again
+  const more = prev?.offer && password.startsWith(prev.offer.password);
+  if (unsure || (password && !username && !changing && (prev?.unsure || (prev?.offer && !more)))) return unclear();
+  if (!password) {
+    if (unfinished && prev?.offer) return session.set({ [key]: { at: now, username: '', url, origin, unsure: true, sent } });
+    if (!username) return;
+    // The code after a password, sent with the username still on the page or taken for one: the offer stands.
+    if (prev?.offer && username === prev.username) return session.set({ [key]: { ...prev, at: now } });
+    // Digits from a field nothing names: a code, or another account's number.
+    if ((prev?.offer || prev?.unsure) && guess && /^\d{4,10}$/.test(username)) return session.set({ [key]: { ...prev, at: now, unsure: true } });
+    return session.set({ [key]: { at: now, username, url, origin, sent } }); // username step of a two-step login
+  }
+  const named = !!username;
+  if (!prev?.offer || more) username ||= prev?.username || '';
   const v = await vault();
-  if (version !== stateVersion || !v.open || v.neverSave.includes(new URL(url).hostname)) return session.remove(key);
+  if (!v.open || v.neverSave.includes(new URL(url).hostname)) return session.set({ [key]: { at: now, username: '', url, origin, unsure: true, sent: true } });
   const logins = forSite(v, url);
   const lower = username.toLowerCase();
-  const same = username ? logins.filter((i) => i.username.toLowerCase() === lower) : logins.length === 1 ? logins : [];
-  if (logins.some((i) => i.password === password && (!username || i.username.toLowerCase() === lower)) || (!username && !same.length && logins.length)) {
-    return session.remove(key);
+  // A change-password form names its login by the old password. Without that or a username it could be any login's.
+  const same = logins.filter((i) => (username || changing) && (!username || i.username.toLowerCase() === lower) && (!changing || i.password === current));
+  if (changing && !same.length) return unclear(); // an old password that isn't saved for whoever the form names
+  const known = named ? logins.filter((i) => i.username.toLowerCase() === lower) : changing ? [] : logins;
+  if (known.some((i) => i.password === password) || (!username && !same.length && logins.length)) {
+    // e.g. the right password after a wrong one that is still being offered
+    await dropOffers(tabId);
+    return session.set({ [key]: { at: now, username: '', url, origin, unsure: true, sent: true } });
   }
-  const offer = same.length ? { kind: 'update', a: same[0].a, id: same[0].id, username: same[0].username } : { kind: 'add', username };
+  // Some sites mask a one-time code without saying what it is.
+  if (digits(password) && ((sent && !more) || (!changing && (prev?.unsure || !username)) || same.some((i) => !digits(i.password)))) return unclear();
+  const can = same.filter((i) => i.edit !== false); // the others are read-only: shared by an organization
+  if (same.length && !can.length) return unclear();
+  const offer = can.length ? { kind: 'update', a: can[0].a, id: can[0].id, username: can[0].username,
+    choices: can.map((i) => ({ a: i.a, id: i.id, name: i.name, username: i.username, uris: i.uris, rev: i.rev })) } : { kind: 'add', username };
+  await dropOffers(tabId, { ...offer, password }); // this one is newer
   // domain: sign-in often lands on another subdomain (login.example.com -> app.example.com)
-  await session.set({ [key]: { at: now, username, url, origin, offer: { ...offer, password, origin, domain: bw.baseDomain(page.hostname) } } });
+  const again = !!prev?.offer && !prev.shown && prev.offer.password === password;
+  await session.set({ [key]: { at: now, username, url, origin, again, named, offer: { ...offer, password, origin, domain: bw.baseDomain(page.hostname) } } });
+  // a single-page app may have moved on before this was stored; onUpdated then found nothing to offer
+  const from = frameId === 0 ? href : tabUrl; // where the tab was; a frame knows only its own address
+  const tab = typeof from === 'string' && await chrome.tabs.get(tabId).catch(() => null);
+  // after what this tab has sent since: that this was only a click on Show, or a newer password
+  if (tab?.status === 'complete' && tab.url && tab.url !== from) submitting = submitting.catch(() => {}).then(() => offerNow(tabId, tab)).catch(() => {});
 }
 chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   if (info.url || info.status === 'complete') badge(tabId, tab.url);
   // loaded, or a single-page app moved to another URL
   if (!(info.status === 'complete' || (info.url && tab.status === 'complete'))) return;
-  const { [`pending:${tabId}`]: p } = await session.get(`pending:${tabId}`);
+  await (submitting = submitting.catch(() => {}).then(async () => { // in turn: a submission must not change what this reads
+    await forgetOffer(tabId, (key, offer) => offer.expires <= Date.now()); // left behind by a page that is gone
+    await offerNow(tabId, tab);
+  }));
+});
+// Where the tab is by now: another page may have been passed on the way, on another site too.
+async function offerNow(tabId, tab) {
+  const now = await chrome.tabs.get(tabId).catch(() => null);
+  if (now?.status !== 'loading') await offerSave(tabId, now?.url ? now : tab);
+}
+async function offerSave(tabId, tab) {
+  const name = `pending:${tabId}`;
+  const p = await withStateLock(async () => {
+    const { [name]: pending } = await session.get(name);
+    if (pending?.shown) { // only looked at: what is left is a username from the step before, not one beside that password
+      const { at, url, origin, named } = pending;
+      await session.set({ [name]: { at, username: named ? '' : pending.username, url, origin } });
+      return null;
+    }
+    // offered once, or dropped; a password on its own after it may be a second try or, from an account chooser, someone else's
+    if (pending?.offer) await session.set({ [name]: { at: pending.at, username: '', url: pending.url, origin: pending.origin, unsure: true, sent: true } });
+    return pending;
+  });
   if (!p?.offer) return;
-  await session.remove(`pending:${tabId}`); // offered once, or dropped
   if (Date.now() - p.at > 60e3) return;
   let current;
   try { current = new URL(tab.url); } catch { return; }
   if (!http(tab.url) || bw.baseDomain(current.hostname) !== p.offer.domain) return;
   const key = crypto.randomUUID();
-  const version = stateVersion;
-  await session.set({ [`save:${key}`]: { ...p.offer, tabId, expires: Date.now() + 60e3 } });
-  if (version !== stateVersion) return session.remove(`save:${key}`);
+  await forgetOffer(tabId); // its bar is replaced
+  await session.set({ [`save:${key}`]: { ...p.offer, tabId, expires: Date.now() + 60e3 }, [`bar:${tabId}`]: key });
   chrome.tabs.sendMessage(tabId, { bwliteBar: key }, { frameId: 0 }).catch(() => session.remove(`save:${key}`));
-});
-chrome.tabs.onRemoved.addListener((tabId) => session.remove(`pending:${tabId}`));
+}
+// Every offer of a tab, its bar and a window reviewing one; not those for this same login, if given.
+async function dropOffers(tabId, but) {
+  const what = (o) => JSON.stringify([o.kind, o.username, o.password, o.choices?.map((c) => [c.a, c.id])]), same = (r) => but && what(r) === what(but);
+  const offers = Object.entries(await session.get(null)).filter(([k, r]) => k.startsWith('save:') && r?.tabId === tabId && !same(r)).map(([k]) => k);
+  if (!offers.length) return;
+  await session.remove(offers);
+  chrome.tabs.sendMessage(tabId, { bwliteBar: false }, { frameId: 0 }).catch(() => {});
+}
+// bar:<tabId> is the offer that tab's save bar shows. Its password goes with the bar, unless its window is open.
+async function forgetOffer(tabId, onlyIf = () => true) {
+  const name = `bar:${tabId}`, { [name]: key } = await session.get(name);
+  if (!key) return;
+  const { [`save:${key}`]: offer } = await session.get(`save:${key}`);
+  if (offer && !onlyIf(key, offer)) return;
+  await session.remove(offer?.opened ? name : [name, `save:${key}`]);
+}
+// The bar was dismissed, ran out or left with its page. Nobody could read one shown for a moment on a page that was only
+// passed through (a redirect after signing in), so that offer waits for the next page.
+async function barGone(tabId, key, left) {
+  const saved = `save:${key}`, name = `pending:${tabId}`, s = await session.get([saved, name]), offer = s[saved];
+  if (left && offer?.tabId === tabId && !offer.opened && !s[name]?.offer && !(s[name]?.at > offer.expires - 60e3) && Date.now() - (offer.expires - 60e3) < 3000) {
+    const { tabId: _, expires, ...rest } = offer;
+    await session.set({ [name]: { at: Date.now(), username: '', url: offer.origin, origin: offer.origin, offer: rest } });
+    if (!await chrome.tabs.get(tabId).catch(() => null)) await session.remove(name); // it left because the tab was closed
+  }
+  await forgetOffer(tabId, (k) => k === key);
+}
+chrome.tabs.onRemoved.addListener((tabId) => { session.remove(`pending:${tabId}`); forgetOffer(tabId); });
 
 // The page bar only asks for review. The offer itself stays in session storage
 // and is opened in an extension window after Chrome authenticates the sender's
@@ -204,23 +306,54 @@ async function openSave(key, sender) {
   let currentOrigin;
   try { currentOrigin = new URL(current?.url || '').origin; } catch { return { fallback: true }; }
   if (current?.id !== sender.tab.id || currentOrigin !== page.origin) return { fallback: true };
-  return withStateLock(async () => {
-    const keyName = `save:${key}`;
+  const keyName = `save:${key}`;
+  const offer = await withStateLock(async () => {
     const stored = await session.get(keyName);
     const offer = stored[keyName];
     if (!offer || offer.opened || offer.tabId !== sender.tab.id || offer.domain !== bw.baseDomain(page.hostname)
-      || !Number.isFinite(offer.expires) || offer.expires <= Date.now()) return { fallback: true };
-    const opened = { ...offer, opened: true };
-    await session.set({ [keyName]: opened });
-    try {
-      await chrome.windows.create({ url: `popup.html#save=${key}`, type: 'popup', width: 410, height: 240 });
-      return { opened: true };
-    } catch {
-      await session.set({ [keyName]: offer });
-      return { fallback: true };
-    }
+      || !Number.isFinite(offer.expires) || offer.expires <= Date.now()) return null;
+    await session.set({ [keyName]: { ...offer, opened: true } });
+    return offer;
   });
+  if (!offer) return { fallback: true };
+  try {
+    await openWindow('save', key, 240); // not under the lock: see openWindow
+    return { opened: true };
+  } catch {
+    await session.set({ [keyName]: offer });
+    return { fallback: true };
+  }
 }
+
+// A BW Lite window for the hand-off `${kind}:${key}`. Closing it with its X must drop the hand-off (a password, or a request
+// that keeps its tab busy), and Firefox doesn't finish what a closing page starts.
+// In Firefox create() never settles for a window that is closed while it is being made; `opening` covers those.
+const opening = new Set();
+async function openWindow(kind, key, height) {
+  const handoff = `${kind}:${key}`;
+  opening.add(handoff);
+  const w = await chrome.windows.create({ url: `popup.html#${kind}=${key}`, type: 'popup', width: 410, height }).finally(() => opening.delete(handoff));
+  if (!w) return;
+  await session.set({ [`window:${w.id}`]: handoff });
+  await chrome.windows.get(w.id).catch(() => windowClosed(w.id)); // closed before that was stored
+}
+async function windowClosed(id) {
+  const name = `window:${id}`, { [name]: handoff } = await session.get(name);
+  if (handoff) return session.remove(name).then(() => dropHandoff(handoff));
+  const stuck = [...opening];
+  if (!stuck.length) return;
+  await new Promise((resolve) => setTimeout(resolve, 1000)); // one that is merely slow has its tab by then
+  const tabs = await chrome.tabs.query({});
+  for (const h of stuck) if (opening.has(h) && !tabs.some((t) => t.url?.endsWith(`#${h.replace(':', '=')}`))) opening.delete(h), await dropHandoff(h);
+}
+async function dropHandoff(handoff) {
+  const { [handoff]: r } = await session.get(handoff);
+  await session.remove(handoff);
+  // closed too early for the window itself to tell the page (which ignores a second answer)
+  if (r && handoff.startsWith('pk:')) chrome.tabs.sendMessage(r.tabId, { bwliteRes: r.id, error: { name: 'NotAllowedError', message: 'Cancelled' } },
+    r.documentId ? { documentId: r.documentId } : { frameId: 0 }).catch(() => {});
+}
+chrome.windows.onRemoved.addListener(windowClosed);
 
 // --- messages from inpage.js / bridge.js -----------------------------------------------
 
@@ -260,7 +393,9 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
       : Promise.resolve({ bwliteRes: m.bwliteReq, fallback: true })
     : m?.bwliteMenu === true && sender.tab && http(sender.url) ? menu(sender)
     : typeof m?.bwliteFillKey === 'string' && m.bwliteFillKey.length < 200 && sender.tab && http(sender.url) ? fillFromMenu(m.bwliteFillKey, sender)
-    : m?.bwliteSubmit && sender.tab ? submitted(sender.tab.id, sender.url, m.bwliteSubmit).then(() => null)
+    : m?.bwliteSubmit && sender.tab ? (submitting = submitting.then(() => submitted(sender, m.bwliteSubmit)).catch(() => {})).then(() => null)
+    : typeof m?.bwliteSaveDrop === 'string' && sender.tab && sender.frameId === 0 ? (submitting = submitting.then(() => barGone(sender.tab.id, m.bwliteSaveDrop, m.left)).catch(() => {})).then(() => null)
+    : requestId(m?.bwliteAbort) && senderOrigin ? abortPasskey(m.bwliteAbort, sender.tab.id).then(() => null)
     : typeof m?.bwliteSaveOpen === 'string' ? openSave(m.bwliteSaveOpen, sender)
     : m?.bwliteUsed && typeof m.bwliteUsed.a === 'string' && m.bwliteUsed.a.length < 65
       && typeof m.bwliteUsed.id === 'string' && m.bwliteUsed.id.length < 200 ? markUsed(m.bwliteUsed)
@@ -282,22 +417,26 @@ async function menu(sender) {
 
 async function fillFromMenu(k, sender) {
   const v = await vault();
-  const version = stateVersion;
   const item = v.items.find((i) => `${i.a}:${i.id}` === k);
-  if (!item || item.reprompt || version !== stateVersion || !http(sender.url) || !bw.matches(item, sender.url, v.equiv.get(item.a))) return null;
-  if (!await markUsed(item, version)) return null;
-  const beforeCode = await session.get(`${item.a}:key`);
-  if (!beforeCode[`${item.a}:key`]) return null;
+  if (!item || item.reprompt || !http(sender.url) || !bw.matches(item, sender.url, v.equiv.get(item.a))) return null;
+  const open = await stillOpen(item);
   const code = item.totp ? (await bw.totp(item.totp).catch(() => null))?.code || null : null;
-  const afterCode = await session.get(`${item.a}:key`);
-  if (afterCode[`${item.a}:key`] !== beforeCode[`${item.a}:key`]) return null;
+  if (!await open()) return null;
   return { username: item.username, password: item.password, code };
 }
 
 // --- passkeys: check the request and open a BW Lite window for it; that window (popup.js passkeyView) answers the
 // page directly. The origin comes from Chrome (sender.origin), never from the page.
 
-async function passkey({ bwliteReq, kind, options: o }, { origin, tab, documentId }) {
+// The page gave up on a request: dropping the hand-off closes its window. One that isn't stored yet never will be.
+const aborted = new Set();
+const abortPasskey = (id, tabId) => withStateLock(async () => {
+  const [name] = Object.entries(await session.get(null)).find(([k, r]) => k.startsWith('pk:') && r?.tabId === tabId && r.id === id) || [];
+  if (name) await session.remove(name);
+  else aborted.add(id);
+});
+
+async function passkey({ bwliteReq, kind, options: o }, { origin, url, tab, documentId }) {
   const fallback = { bwliteRes: bwliteReq, fallback: true };
   let page;
   try { page = new URL(origin); } catch { return fallback; }
@@ -310,21 +449,19 @@ async function passkey({ bwliteReq, kind, options: o }, { origin, tab, documentI
   if (page.origin !== origin || !https(origin)
     || (bw.isPublicSuffix(rpId) && !(host === 'localhost' && rpId === 'localhost'))) return fallback;
   if (!(host === rpId || host.endsWith(`.${rpId}`)) && !(await relatedOrigins(rpId, origin))) return fallback;
-  const version = stateVersion;
   if (!(await mayAnswer(kind, rpId))) return fallback;
-  if (version !== stateVersion) return fallback;
   const key = crypto.randomUUID();
   // One window per tab; the lock makes check-and-set atomic against a page firing many requests at once. The window
   // closes itself at `expires` (page.js uses the same clamp plus slack), so a stale record frees the tab.
   const busy = await withStateLock(async () => {
+    if (aborted.delete(bwliteReq)) return 'aborted';
     if (Object.entries(await session.get(null)).some(([k, r]) => k.startsWith('pk:') && r?.tabId === tab.id && r.expires > Date.now())) return true;
-    await session.set({ [`pk:${key}`]: { id: bwliteReq, kind, options: o, origin, rpId, tabId: tab.id, documentId,
+    await session.set({ [`pk:${key}`]: { id: bwliteReq, kind, options: o, origin, url, rpId, tabId: tab.id, documentId,
       expires: Date.now() + Math.min(Math.max(Number(o.timeout) || 300e3, 60e3), 600e3) } });
   });
   if (busy) return { bwliteRes: bwliteReq, error: { name: 'NotAllowedError', message: 'A passkey request is already pending' } };
-  if (version !== stateVersion) return session.remove(`pk:${key}`).then(() => fallback);
   try {
-    await chrome.windows.create({ url: `popup.html#pk=${key}`, type: 'popup', width: 410, height: 320 });
+    await openWindow('pk', key, 320);
   } catch (e) {
     await session.remove(`pk:${key}`);
     throw e;

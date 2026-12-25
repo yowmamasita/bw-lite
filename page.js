@@ -31,22 +31,27 @@
     }));
   }
 
-  // ponytail: an AbortSignal on the request is ignored; the BW Lite window stays open until answered or closed.
-  const ask = (kind, publicKey) => new Promise((resolve) => {
+  // Aborting (the user picked another way to sign in) closes the BW Lite window, so the site can ask again.
+  const ask = (kind, publicKey, signal) => new Promise((resolve, reject) => {
     const id = crypto.randomUUID();
-    const done = (r) => (removeEventListener('message', on), clearTimeout(t), resolve(r));
+    const stop = () => (removeEventListener('message', on), clearTimeout(t), signal?.removeEventListener('abort', aborted));
+    const done = (r) => (stop(), resolve(r));
+    const aborted = () => (stop(), postMessage({ bwliteAbort: id }, '*'), reject(signal.reason));
     const on = (e) => e.source === window && e.data?.bwliteRes === id && done(e.data);
     // background.js gives the window the same clamped deadline; the 5 s slack lets the window's answer arrive first
     const t = setTimeout(() => done({ error: { name: 'NotAllowedError', message: 'Timed out' } }),
       Math.min(Math.max(Number(publicKey.timeout) || 300e3, 60e3), 600e3) + 5e3);
     addEventListener('message', on);
-    postMessage({ bwliteReq: id, kind, options: toJSON(publicKey) }, '*');
+    signal?.addEventListener('abort', aborted);
+    postMessage({ bwliteReq: id, kind, options: publicKey }, '*');
   });
 
   // Passkey autofill (mediation: conditional) stays with the browser.
   const wrap = (kind) => async function (o) {
-    if (!o?.publicKey || o.mediation === 'conditional') return native[kind](o);
-    const r = await ask(kind, o.publicKey);
+    if (!o?.publicKey || o.mediation === 'conditional' || (o.signal && (!(o.signal instanceof AbortSignal) || o.signal.aborted))) return native[kind](o);
+    let options;
+    try { options = toJSON(o.publicKey); } catch { return native[kind](o); } // not something we can read: the browser's to judge
+    const r = await ask(kind, options, o.signal);
     if (r.fallback) return native[kind](o);
     if (r.error) throw new DOMException(r.error.message, r.error.name);
     return credential(r.result);

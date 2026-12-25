@@ -37,7 +37,9 @@ input[type="checkbox"]:checked { background: var(--fg); border-color: var(--fg);
 .info input { padding: 3px 6px; font-weight: 600; }
 .muted { margin: 0 0 10px; }
 .list + .inline { margin-top: 10px; }
-.inline + .inline { margin-top: 6px; }
+.inline + .inline, form + .inline { margin-top: 6px; }
+label + .inline { margin-top: 10px; }
+form > .inline { margin-top: 0; }
 .bar { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; }
 .brand { font-weight: 700; font-size: 11px; letter-spacing: .12em; text-transform: uppercase; }
 .bar nav { display: flex; gap: 2px; }

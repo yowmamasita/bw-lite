@@ -26,9 +26,11 @@ function h(tag, props = {}, ...kids) {
     if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
     else if (v != null && v !== false) el[k] = v;
   }
-  el.append(...kids.flat().filter((k) => k != null && k !== false && k !== '' && k !== 0)); // `n && node` children
+  el.append(...present(kids));
   return el;
 }
+const present = (kids) => kids.flat().filter((k) => k != null && k !== false && k !== '' && k !== 0); // `n && node` children
+const render = (...kids) => app.replaceChildren(...present(kids)); // which would print the others as "false" or "null"
 const field = (label, el) => h('label', {}, label, el);
 const title = (text) => h('h1', {}, text, themeButton());
 const newId = () => crypto.randomUUID().slice(0, 8);
@@ -146,7 +148,7 @@ async function start() {
       session.remove(`pk:${modeKey}`);
       return window.close();
     }
-    tab = { id: pk.tabId, url: pk.origin };
+    tab = { id: pk.tabId, url: pk.url || pk.origin }; // the whole URL: a login may match only part of the site
     addEventListener('pagehide', () => answer(CANCEL)); // closing the window cancels
     pkTimer = setTimeout(() => answer(TIMEOUT), pk.expires - Date.now()); // a missing expires times out at once
   }
@@ -195,11 +197,10 @@ async function start() {
   if (mode === 'save' && (!accounts.length || !unlocked().length)) return closeSave();
   if (!accounts.length) return loginView();
   if (!unlocked().length) return unlockView();
-  const problems = await loadVaults(s);
-  await loadEquiv();
+  const problems = await loadVaults(await session.get(null)); // not s: another window may have synced since
   vaultView();
   if (problems) status(problems);
-  if (!mode) refreshStale();
+  if (mode !== 'save') refreshStale(); // for a passkey too: it may have been made on another device
 }
 
 // 0.1/0.2 stored one account in flat keys. Move it into the accounts list; its cached vault is re-synced.
@@ -245,6 +246,7 @@ async function setList(a, items, persist = true) {
   if (acct(a.id) !== a || !keys[a.id]) return;
   if (!validList(items)) throw new Error('Vault cache is invalid');
   lists[a.id] = items;
+  merge();
   const list = JSON.stringify(items);
   await Promise.all([
     session.set({ [`${a.id}:list`]: list }),
@@ -262,11 +264,12 @@ async function loadVaults(s = {}) {
   const todo = unlocked().filter((a) => !lists[a.id]);
   const res = await Promise.allSettled(todo.map((a) => accountTask(a, () => loadAccount(a, s)).then((r) => r === 'sync' && syncAccount(a))));
   merge();
+  await loadEquiv();
   return failures(todo, res);
 }
 
 async function loadAccount(a, s) {
-  if (acct(a.id) !== a || !keys[a.id]) return;
+  if (acct(a.id) !== a || !keys[a.id] || lists[a.id]) return; // another window's sync may have brought the list already
   const cachedKey = s[`${a.id}:key`];
   if (s[`${a.id}:list`] && keyBytes(cachedKey) && bw.b64(keys[a.id]) === cachedKey) {
     try {
@@ -303,10 +306,24 @@ const failures = (todo, res) =>
 
 // Sync button / Ctrl+S, refreshStale() on open, and an account with no local data yet. Unchanged items aren't decrypted again.
 // The download runs outside the state lock so background.js (autofill, badge) isn't blocked while it waits on the network.
+// `<account>:writes` changes with every server answer applied in any window (a sync, save or delete). A sync that was asked
+// for before the last change may be older than it and would undo it here, so then the vault is downloaded again instead.
+const marker = async (a) => { // call it in an accountTask
+  const name = `${a.id}:writes`, { [name]: now } = await session.get(name);
+  return now || mark(a); // locking clears it, so a missing one must not look unchanged
+};
+const mark = async (a) => { const id = newId(); await session.set({ [`${a.id}:writes`]: id }); return id; };
 const syncAccount = async (a) => {
   if (acct(a.id) !== a || !keys[a.id]) return;
+  const before = await accountTask(a, () => marker(a));
+  if (!before) return; // locked or removed
   const sync = await bw.api(sess(a), '/sync');
-  return accountTask(a, () => syncAccountNow(a, sync));
+  const res = await accountTask(a, async () => {
+    if (await marker(a) !== before) return 'again';
+    await mark(a);
+    return syncAccountNow(a, sync);
+  });
+  return res === 'again' ? syncAccount(a) : res;
 };
 async function syncAccountNow(a, sync) {
   const p = `${a.id}:`;
@@ -331,34 +348,42 @@ async function syncAccountNow(a, sync) {
 
 // Opening or unlocking the popup syncs vaults last synced over 5 minutes ago, in the background, so a change made in another
 // client (a new TOTP secret, a changed password) shows up without pressing sync.
-async function refreshStale() {
-  const stale = unlocked().filter((a) => Date.now() - (a.lastSync || 0) > 5 * 60e3);
-  if (!stale.length) return;
-  const res = await Promise.allSettled(stale.map(syncAccount));
-  merge();
-  const q = document.getElementById('search');
-  if (!q) return; // an edit form or another view is open; it picks up the new data when it returns to the list
-  const focused = document.activeElement === q, at = q.selectionStart;
-  vaultView();
-  const fresh = document.getElementById('search');
-  if (focused) (fresh.focus(), fresh.setSelectionRange?.(at, at));
-  const problems = failures(stale, res);
-  if (problems) status(problems);
+const refreshStale = () => syncAccounts(unlocked().filter((a) => Date.now() - (a.lastSync || 0) > 5 * 60e3));
+const syncAll = () => syncAccounts(unlocked());
+let syncing = false; // the sync button was clicked and isn't done
+let notice = ''; // a sync problem the list has yet to show
+async function syncAccounts(todo) {
+  if (!todo.length) return;
+  const res = await Promise.allSettled(todo.map(syncAccount));
+  const shown = refreshView(), problems = failures(todo, res);
+  if (!shown) notice = problems; // an edit form or another view is open; the list shows it when it returns
+  else if (problems) status(problems);
 }
 
-async function syncAll() {
-  const todo = unlocked();
-  const res = await Promise.allSettled(todo.map(syncAccount));
+// Redraws the login or passkey list with new data. False if something else is open: it is left alone.
+function refreshView() {
   merge();
-  vaultView();
-  const problems = failures(todo, res);
-  if (problems) throw new Error(problems);
+  const q = document.getElementById('search');
+  if (q) {
+    const focused = document.activeElement === q, at = q.selectionStart;
+    vaultView();
+    const fresh = document.getElementById('search');
+    if (focused) (fresh.focus(), fresh.setSelectionRange?.(at, at));
+    return true;
+  }
+  if (!pk || pkBusy || !document.getElementById('passkeys')) return false;
+  const target = document.getElementById('target')?.value;
+  const focused = document.activeElement?.closest('button'), key = (b) => b.value || b.textContent; // value: its passkey or login
+  passkeyView();
+  if (target) document.getElementById('target').value = target;
+  if (focused) [...app.querySelectorAll('button')].find((b) => key(b) === key(focused))?.focus();
+  return true;
 }
 
 function loginView() {
   if (mode === 'save') return closeSave();
   const server = h('input', { value: accounts.at(-1)?.server || 'https://vault.bitwarden.com', required: true });
-  const email = h('input', { type: 'email', required: true });
+  const email = h('input', { inputMode: 'email', required: true }); // not type=email: that refuses letters like ł
   const pw = h('input', { type: 'password', required: true });
   const label = h('input', { placeholder: 'Defaults to the email' });
   const code = h('input', { autocomplete: 'one-time-code' });
@@ -395,7 +420,7 @@ function loginView() {
   },
     field('Server', server), field('Email', email), field('Master password', pw), field('Label', label), codeField,
     h('div', { className: 'inline' }, btn, accounts.length && h('button', { type: 'button', onclick: accountsView }, 'Cancel')), err);
-  app.replaceChildren(title(accounts.length ? 'Add vault' : 'BW Lite'), form);
+  render(title(accounts.length ? 'Add vault' : 'BW Lite'), form);
   email.focus();
 }
 
@@ -423,8 +448,9 @@ function unlockView() {
     field(`Master password${todo.length > 1 ? ' (tried on every locked vault)' : ''}`, pw),
     h('p', { className: 'muted' }, `Locked: ${todo.map((a) => a.label).join(', ')}`),
     h('div', { className: 'inline' }, btn, unlocked().length && h('button', { type: 'button', onclick: vaultView }, 'Skip')), err);
-  app.replaceChildren(title('BW Lite'), form, h('button', { className: 'link', onclick: accountsView }, 'Vaults'));
+  render(title('BW Lite'), form, pk ? elsewhere() : h('button', { className: 'link', onclick: accountsView }, 'Vaults'));
   pw.focus();
+  if (pk) fitWindow();
 }
 
 function accountsView() {
@@ -442,7 +468,7 @@ function accountsView() {
         h('button', { title: 'Lower autofill priority', disabled: i === accounts.length - 1, onclick: () => move(i, 1) }, '↓'),
         remove));
   });
-  app.replaceChildren(title('Vaults'),
+  render(title('Vaults'),
     h('p', { className: 'muted' }, 'Order is the autofill priority: the first vault with a login for the site fills, unless you last used another one there.'),
     h('div', { className: 'list' }, rows),
     h('div', { className: 'inline' },
@@ -480,7 +506,7 @@ async function removeAccount(a) {
     try {
       await local.remove([`${p}index`, `${p}index2`, `${p}index3`, `${p}index4`, `${p}eq`, `${p}ids`, `${p}profile`, ...ids.map((id) => `${p}c:${id}`)]);
     } finally {
-      await session.remove([`${p}key`, `${p}list`]);
+      await session.remove([`${p}key`, `${p}list`, `${p}writes`]);
     }
     const { used = {} } = await local.get('used');
     await local.set({ used: Object.fromEntries(Object.entries(used || {}).filter(([k]) => !k.startsWith(`${a.id}:`))) });
@@ -503,6 +529,8 @@ async function lockAll() {
     const next = latest.map((a) => { const copy = { ...a }; delete copy.persistKey; return copy; });
     await local.set({ accounts: next }); // first, so background cannot reopen a persisted key in between
     adoptAccounts(next);
+    // a passkey window that is still starting won't find its request any more, so answer its page here
+    for (const [k, r] of Object.entries(await session.get(null))) if (k.startsWith('pk:') && r?.id) tell(r, CANCEL);
     await session.clear();
   });
   unlockView();
@@ -547,21 +575,26 @@ function repromptView(i, next) {
       run(btn, err, async () => {
         const k = a && keys[a.id] && await bw.unlock(pw.value, a.email, a.kdf, a.protectedKey);
         if (!k || !keys[a.id] || bw.b64(k) !== bw.b64(keys[a.id])) throw new Error('Wrong master password');
+        const now = vault.find((x) => x.a === i.a && x.id === i.id);
         vaultView();
-        await next();
+        if (!now) return status('This login was deleted meanwhile');
+        await next(now).catch((e) => status(e?.message || String(e))); // this form is gone by now
       });
     },
   }, field(`Master password for ${i.name || 'this login'}`, pw), h('div', { className: 'inline' }, btn, h('button', { type: 'button', onclick: vaultView }, 'Cancel')), err);
-  app.replaceChildren(title('BW Lite'), form);
+  render(title('BW Lite'), form);
   pw.focus();
 }
 
-// Applies a saved cipher from the server's reply locally, no full sync needed.
-async function storeCipher(a, raw) {
+// Applies a saved cipher from the server's reply locally, no full sync needed. Another window may have got further
+// meanwhile: an edited login that is gone was deleted there, and a newer revision stays.
+async function storeCipher(a, raw, edited) {
   if (acct(a.id) !== a || !keys[a.id] || !raw?.id) return;
   const p = `${a.id}:`;
   const stored = await local.get(`${p}ids`);
   const ids = Array.isArray(stored[`${p}ids`]) ? stored[`${p}ids`] : [];
+  const { [`${p}c:${raw.id}`]: now } = await local.get(`${p}c:${raw.id}`);
+  if ((edited && !ids.includes(raw.id)) || Date.parse(now?.revisionDate) > Date.parse(raw.revisionDate)) return;
   await local.set({ [`${p}c:${raw.id}`]: raw, [`${p}ids`]: ids.includes(raw.id) ? ids : [...ids, raw.id] });
   const base = await latestList(a);
   await setList(a, [...base.filter((i) => i.id !== raw.id), strip(await fullItem(a, raw))].sort(byName));
@@ -574,6 +607,7 @@ async function deleteItem(item) {
   await bw.deleteCipher(sess(a), item.id); // outside the lock, like syncAccount
   await accountTask(a, async () => {
     if (acct(a.id) !== a || !keys[a.id]) return;
+    await mark(a);
     const p = `${a.id}:`;
     const stored = await local.get(`${p}ids`);
     const ids = Array.isArray(stored[`${p}ids`]) ? stored[`${p}ids`] : [];
@@ -597,14 +631,15 @@ async function saveItem(a, item, value, authorize = async () => true) {
   try {
     raw = await bw.saveCipher(sess(a), keys[a.id], item, value); // outside the lock, like syncAccount
   } catch (e) {
-    if (/\(409\)/.test(e?.message || '')) throw new Error('Login changed elsewhere; sync and try again');
+    if (/\(409\)|out of date/i.test(e?.message || '')) throw new Error('Login changed elsewhere; sync and try again');
     throw e;
   }
   await accountTask(a, async () => {
+    await mark(a);
     if (!await authorize()) return;
     const sessionKey = await session.get(`${a.id}:key`);
     if (acct(a.id) === a && keys[a.id] && sessionKey[`${a.id}:key`] === bw.b64(keys[a.id])) {
-      await storeCipher(a, raw);
+      await storeCipher(a, raw, !!item);
       saved = true;
     }
   });
@@ -619,6 +654,7 @@ function status(msg) {
 async function copy(btn, text) {
   await navigator.clipboard.writeText(text);
   const old = btn.textContent;
+  if (old === 'Copied') return; // clicked again: the first click's timer restores the label
   btn.textContent = 'Copied';
   setTimeout(() => (btn.textContent = old), 1000);
 }
@@ -626,15 +662,17 @@ async function copy(btn, text) {
 async function fill(item, confirmed) {
   const key = keys[item.a];
   if (!key) return status('Vault locked; unlock it before filling');
-  if (item.reprompt && !confirmed) return repromptView(item, () => fill(item, true));
+  if (item.reprompt && !confirmed) return repromptView(item, (now) => fill(now, true));
   let code = null;
   if (item.totp) code = (await bw.totp(item.totp).catch(() => null))?.code;
   const guard = async () => {
     const current = await session.get(`${item.a}:key`);
-    return keys[item.a] === key && current[`${item.a}:key`] === bw.b64(key);
+    // a sync may have changed or removed the login meanwhile
+    const now = vault.find((i) => i.a === item.a && i.id === item.id);
+    return keys[item.a] === key && current[`${item.a}:key`] === bw.b64(key) && JSON.stringify(now) === JSON.stringify(item);
   };
   const ok = await fillTab(tab.id, item, equiv.get(item.a), code, guard).catch((e) => status(e.message));
-  if (!ok) return ok === false && status('No login form for this login on the page');
+  if (!ok) return ok === false && status(await guard() ? 'No login form for this login on the page' : 'This login was changed or locked meanwhile; try again');
   if (!await guard()) return status('Vault locked before filling finished');
   await markUsed(item); // before the clipboard, which can throw and leave the fill unrecorded
   if (code) await navigator.clipboard.writeText(code);
@@ -642,7 +680,11 @@ async function fill(item, confirmed) {
 }
 
 function totpButton(item) {
-  const b = h('button', { className: 'quiet totp', title: 'Copy TOTP code', onclick: async () => copy(b, (await bw.totp(item.totp)).code) });
+  const b = h('button', { className: 'quiet totp', title: 'Copy TOTP code', onclick: async () => {
+    const send = async (now = item) => copy(b, (await bw.totp(now.totp)).code);
+    return item.reprompt ? repromptView(item, (now) => send(now).then(() => status('Code copied'))) : send();
+  } });
+  if (item.reprompt) return (b.textContent = 'TOTP'), b; // like the password: not shown
   const tick = () => bw.totp(item.totp).then((t) => (b.textContent = `${t.code} · ${t.remaining}s`), () => (b.textContent = 'bad TOTP'));
   tick();
   b._tick = tick;
@@ -675,7 +717,7 @@ function vaultView() {
       here.includes(i) && h('button', { className: i === top ? 'primary' : '', title: i === top ? 'Fill (Enter)' : 'Fill', onclick: () => fill(i) }, 'Fill'),
       i.username && quiet('user', 'Copy username', (e) => copy(e.target, i.username)),
       i.password && i.viewPassword !== false && quiet('pass', 'Copy password',
-        (e) => (i.reprompt ? repromptView(i, () => copy(e.target, i.password).then(() => status('Password copied'))) : copy(e.target, i.password))),
+        (e) => (i.reprompt ? repromptView(i, (now) => copy(e.target, now.password).then(() => status('Password copied'))) : copy(e.target, i.password))),
       quiet('edit', 'Edit', () => openEdit(i).catch((e) => status(e.message)))));
   const draw = () => {
     const s = q.value.trim().toLowerCase();
@@ -706,9 +748,16 @@ function vaultView() {
   const last = Math.min(...unlocked().map((a) => a.lastSync || 0));
   const ago = last ? Math.round((Date.now() - last) / 60e3) : null;
   const syncBtn = h('button', {
-    id: 'sync', className: 'quiet', title: `Sync now (Ctrl+S)${ago == null ? '' : ` · last synced ${ago < 1 ? 'just now' : ago < 120 ? `${ago} min ago` : `${Math.round(ago / 60)} h ago`}`}`,
-    onclick: () => ((syncBtn.textContent = 'syncing…'), run(syncBtn, document.getElementById('status'), syncAll).finally(() => (syncBtn.textContent = 'sync'))),
-  }, 'sync');
+    id: 'sync', className: 'quiet', disabled: syncing, title: `Sync now (Ctrl+S)${ago == null ? '' : ` · last synced ${ago < 1 ? 'just now' : ago < 120 ? `${ago} min ago` : `${Math.round(ago / 60)} h ago`}`}`,
+    onclick: async () => {
+      syncing = true;
+      syncBtn.textContent = 'syncing…';
+      await run(syncBtn, document.getElementById('status'), syncAll);
+      syncing = false;
+      const b = document.getElementById('sync'); // the list may have been drawn again since
+      if (b) (b.textContent = 'sync', b.disabled = false);
+    },
+  }, syncing ? 'syncing…' : 'sync');
   const neverLock = h('input', {
     type: 'checkbox', checked: !!st.neverLock,
     onchange: async () => {
@@ -728,7 +777,7 @@ function vaultView() {
   const stillLocked = locked().length;
   const theme = themeButton();
   theme.className = 'quiet';
-  app.replaceChildren(
+  render(
     h('div', { className: 'bar' }, h('span', { className: 'brand' }, 'BW Lite'),
       h('nav', {}, quiet('new', 'Add login', () => editView(null)), syncBtn, quiet('lock', 'Lock all vaults', lockAll), theme)),
     h('header', {}, q), context, list, h('p', { id: 'status', className: 'err' }),
@@ -738,6 +787,7 @@ function vaultView() {
         stillLocked > 0 && h('button', { className: 'link', onclick: unlockView }, `${stillLocked} locked`),
         h('button', { className: 'link', onclick: accountsView }, multi ? `Vaults (${accounts.length})` : 'Vaults'))));
   draw();
+  if (notice) status(notice), notice = '';
   q.focus();
 }
 
@@ -769,10 +819,11 @@ function editView(item) {
       e.preventDefault();
       if (readOnly) return;
       run(btn, err, async () => {
-        if (totp.value.trim()) await bw.totp(totp.value.trim()); // reject a bad secret before saving it
+        const secret = totp.value.trim();
+        if (secret && secret !== item?.totp?.trim()) await bw.totp(secret); // reject a bad new secret; one we can't read (Steam) stays editable
         const a = acct(item?.a || (target ? target.value : unlocked()[0].id));
         if (!await saveItem(a, item, {
-          name: name.value.trim(), username: user.value, password: hidden && !pass.value ? item.password : pass.value, totp: totp.value.trim(), notes: notes.value,
+          name: name.value.trim(), username: user.value, password: hidden && !pass.value ? item.password : pass.value, totp: secret, notes: notes.value,
           uris: uris.value.split('\n').map((u) => u.trim()).filter(Boolean),
         })) throw new Error('Vault locked or removed before the save finished');
         vaultView();
@@ -786,20 +837,20 @@ function editView(item) {
       h('button', { type: 'button', onclick: () => ((pass.value = genPassword()), (pass.type = 'text')) }, 'Gen'))),
     field('TOTP', totp), field('URLs', uris), field('Notes', notes),
     h('div', { className: 'inline' }, btn, h('button', { type: 'button', onclick: vaultView }, 'Cancel'), item && !readOnly && del), err);
-  app.replaceChildren(title(item ? 'Edit login' : 'Add login'), item && accounts.length > 1 && h('p', { className: 'muted' }, vaultTag(item.a)), form);
+  render(title(item ? 'Edit login' : 'Add login'), item && accounts.length > 1 && h('p', { className: 'muted' }, vaultTag(item.a)), form);
   name.focus();
 }
 
 const CANCEL = { error: { name: 'NotAllowedError', message: 'Cancelled' } };
 const TIMEOUT = { error: { name: 'NotAllowedError', message: 'Timed out' } };
-let pkTimer;
+let pkTimer, pkBusy = false;
 
 function closeSave() {
   const active = !!sv;
   saveCancelled = true;
   sv = null;
   if (saveTimer) clearTimeout(saveTimer), saveTimer = null;
-  app.replaceChildren();
+  render();
   if (active) {
     session.remove(`save:${modeKey}`);
     window.close();
@@ -812,6 +863,13 @@ chrome.storage.onChanged.addListener((changes, area) => {
   const has = (key) => Object.prototype.hasOwnProperty.call(changes, key);
   if (mode === 'save' && has(`save:${modeKey}`) && changes[`save:${modeKey}`].newValue === undefined) return closeSave();
   if (mode === 'pk' && has(`pk:${modeKey}`) && changes[`pk:${modeKey}`].newValue === undefined) return answer(CANCEL);
+  let other = false; // another window changed a list
+  for (const [k, v] of Object.entries(changes)) {
+    const id = k.endsWith(':list') && k.slice(0, -5);
+    if (!id || !keys[id] || !v.newValue || v.newValue === JSON.stringify(lists[id])) continue;
+    try { const list = JSON.parse(v.newValue); if (validList(list)) (lists[id] = list, other = true); } catch {}
+  }
+  if (other) refreshView();
   const removed = [...new Set(Object.entries(changes).filter(([k, v]) => /:key$/.test(k) && v.newValue === undefined)
     .map(([k]) => k.slice(0, k.lastIndexOf(':'))))];
   if (!removed.length) return;
@@ -822,10 +880,14 @@ chrome.storage.onChanged.addListener((changes, area) => {
   else if (st && accounts.length) unlocked().length ? vaultView() : unlockView();
 });
 
+// Firefox before 153 rejects a documentId option, even an undefined one; bridge.js runs only in the top frame.
+const tell = ({ id, tabId, documentId }, res) =>
+  chrome.tabs.sendMessage(tabId, { bwliteRes: id, ...res }, documentId ? { documentId } : { frameId: 0 }).catch(() => {});
+
 // Sends the page its answer, once, and closes the window.
 async function answer(res) {
   if (!pk) return;
-  const { id, tabId, documentId } = pk;
+  const request = pk, { id, tabId } = pk;
   pk = null;
   clearTimeout(pkTimer);
   // Cancel and timeout go out before any await: on pagehide (window closed) the document is gone after the first one.
@@ -838,8 +900,7 @@ async function answer(res) {
       if (t) await chrome.windows.update(t.windowId, { focused: true }).catch(() => {});
     }
   }
-  // Firefox before 153 rejects a documentId option, even an undefined one; bridge.js runs only in the top frame.
-  chrome.tabs.sendMessage(tabId, { bwliteRes: id, ...res }, documentId ? { documentId } : { frameId: 0 }).catch(() => {});
+  tell(request, res);
   session.remove(`pk:${modeKey}`);
   window.close();
 }
@@ -852,15 +913,26 @@ async function fitWindow() {
   } catch {}
 }
 
-// ponytail: user verification is the unlocked vault plus this click; there is no extra master password prompt.
+// The ways out of a passkey window, also while the vaults are locked.
+const elsewhere = () => h('div', { className: 'inline' },
+  h('button', { type: 'button', onclick: () => answer({ fallback: true }) }, 'Use device or security key'),
+  h('button', { type: 'button', onclick: () => answer(CANCEL) }, 'Cancel'));
+
+// ponytail: user verification is the unlocked vault plus this click, and the master password for a re-prompt login.
 function passkeyView() {
   const { kind, rpId, origin, options: o } = pk;
-  const err = h('p', { className: 'err' });
+  const err = h('p', { id: 'status', className: 'err' });
   const multi = unlocked().length > 1;
   const pkRow = (text, sub, btn) => h('div', { className: 'row' },
     h('div', { className: 'info' }, h('b', { title: text }, text), sub && h('small', {}, sub)), h('div', { className: 'actions' }, btn));
-  const action = (text, primary, fn) => {
-    const b = h('button', { type: 'button', className: primary ? 'primary' : '', onclick: () => run(b, err, fn) }, text);
+  // one answer per request: while it is made nothing else here can be clicked
+  const action = (text, primary, fn, value) => {
+    const b = h('button', { type: 'button', value, className: primary ? 'primary' : '', onclick: () => {
+      const all = [...app.querySelectorAll('button')];
+      for (const x of all) x.disabled = true;
+      pkBusy = true;
+      return run(b, err, fn).finally(() => { pkBusy = false; for (const x of all) x.disabled = false; });
+    } }, text);
     return b;
   };
   const authorized = async (a) => {
@@ -873,25 +945,27 @@ function passkeyView() {
   const mine = vault.flatMap((i) => (i.passkeys || []).filter((p) => typeof p.rpId === 'string' && p.rpId.toLowerCase() === rpId).map((p) => {
     try { return { i, p, id: bw.b64u(bw.credIdBytes(p.credentialId)) }; } catch { return null; }
   }).filter(Boolean));
-  const others = h('div', { className: 'inline' },
-    h('button', { type: 'button', onclick: () => answer({ fallback: true }) }, 'Use device or security key'),
-    h('button', { type: 'button', onclick: () => answer(CANCEL) }, 'Cancel'));
   const show = (heading, text, rows, extra = '') =>
-    (app.replaceChildren(title(heading), h('p', { className: 'muted' }, text, ' ',
+    (render(title(heading), h('p', { className: 'muted' }, text, ' ',
       locked().length && h('button', { className: 'link', onclick: unlockView }, `${locked().length} locked`)),
-    h('div', { className: 'list' }, rows), extra, others, err), fitWindow());
+    h('div', { id: 'passkeys', className: 'list' }, rows), extra, elsewhere(), err), fitWindow());
 
   if (kind === 'get') {
     const allow = ids(o.allowCredentials);
     // a non-empty allow list stays a restriction even when all its entries are of an unknown type
-    const rows = mine.filter((m) => !o.allowCredentials?.length || allow.has(m.id)).map(({ i, p }) =>
+    const rows = mine.filter((m) => !o.allowCredentials?.length || allow.has(m.id)).map(({ i, p, id }) =>
       pkRow(p.userName || i.username || '(no username)', `${i.name}${multi ? ` · ${acct(i.a)?.label}` : ''}`,
-        action('Use', true, async () => {
-          const result = await bw.passkeyGet(p, o, origin);
-          if (!await authorized(i.a)) return answer(CANCEL);
-          await markUsed(i);
-          answer({ result });
-        })));
+        action('Use', true, async () => (i.reprompt ? repromptView(i, async (now) => {
+          const current = now.passkeys?.find((x) => x.credentialId === p.credentialId);
+          if (!current) throw new Error('This passkey was changed or deleted meanwhile');
+          return sign(now, current);
+        }) : sign(i, p)), id)));
+    async function sign(i, p) {
+      const result = await bw.passkeyGet(p, o, origin);
+      if (!await authorized(i.a)) return answer(CANCEL);
+      await markUsed(i);
+      answer({ result });
+    }
     return show('Sign in with passkey', rows.length ? `Passkeys for ${rpId}:` : `No passkey for ${rpId} in BW Lite.`, rows);
   }
 
@@ -900,6 +974,7 @@ function passkeyView() {
   if (mine.some((m) => exclude.has(m.id))) return show('Save passkey', 'This site\'s passkey is already in BW Lite.', []);
   const save = async (a, item) => {
     if (!a || !await authorized(a)) return answer(CANCEL);
+    if (item?.passkeys) throw new Error('This login has a passkey by now; save this one as a new login'); // saved from another window
     const { passkey, result } = await bw.passkeyCreate(o, origin, rpId);
     if (!await authorized(a)) return answer(CANCEL);
     const v = item ? { ...item, passkey }
@@ -910,10 +985,10 @@ function passkeyView() {
     answer({ result });
   };
   // existing logins for the site that have no passkey yet
-      const rows = vault.filter((i) => bw.matches(i, pageUrl, equiv.get(i.a)) && !i.passkeys).map((i) =>
+  const rows = vault.filter((i) => bw.matches(i, pageUrl, equiv.get(i.a)) && !i.passkeys && i.edit !== false).map((i) =>
     pkRow(i.username || '(no username)', `${i.name}${multi ? ` · ${acct(i.a)?.label}` : ''}`,
-      action('Save here', false, async () => save(acct(i.a), await loadItem(i)))));
-  const target = multi && h('select', {}, unlocked().map((a) => h('option', { value: a.id }, a.label)));
+      action('Save here', false, async () => save(acct(i.a), await loadItem(i)), `${i.a}:${i.id}`)));
+  const target = multi && h('select', { id: 'target' }, unlocked().map((a) => h('option', { value: a.id }, a.label)));
   const create = h('div', { className: 'inline' }, target,
     action('Save as new login', true, () => save(target ? acct(target.value) : unlocked()[0])));
   show('Save passkey', `Save a passkey for ${o.user.name || 'this account'} on ${rpId}${rows.length ? ', in a new login or an existing one:' : '?'}`, rows, create);
@@ -929,14 +1004,23 @@ function saveView() {
   const valid = () => sv && sv.expires === expires && Number.isFinite(expires) && expires > Date.now();
   saveTimer = setTimeout(() => sv?.expires === expires && close(), Math.max(0, expires - Date.now()));
   const target = kind === 'add' && unlocked().length > 1 && h('select', {}, unlocked().map((a) => h('option', { value: a.id }, a.label)));
+  // the logins an update can mean: the same username may be saved for several apps of one site
+  const choices = (kind === 'update' && sv.choices || []).filter((c) => keys[c.a]);
+  const site = (uri) => uri.replace(/^https?:\/\//i, '').replace(/\/$/, '');
+  const label = (c) => [c.name || '(no name)', new Set(choices.map((x) => x.username)).size > 1 && (c.username || '(no username)'), [...new Set(c.uris.map(site))].join(', '), accounts.length > 1 && acct(c.a)?.label].filter(Boolean).join(' · ');
+  const which = choices.length > 1 && h('select', {}, choices.map((c, n) => h('option', { value: n }, label(c))));
   const save = h('button', {
     className: 'primary',
     onclick: () => run(save, err, async () => {
       if (saveCancelled || !valid()) return close();
-      const a = acct(sv.a || (target ? target.value : unlocked()[0].id));
+      const choice = choices[which ? which.value : 0];
+      if (kind === 'update' && !choice) return close();
+      const a = acct(choice?.a || (target ? target.value : unlocked()[0].id));
       if (!a || !keys[a.id]) return close();
-      const item = kind === 'update' ? await loadItem(sv) : null;
+      const item = choice ? await loadItem(choice) : null;
       if (!valid()) return close();
+      if (item?.password === password) return close(); // saved elsewhere meanwhile
+      if (item && (item.username !== choice.username || item.rev !== choice.rev)) throw new Error('This login changed meanwhile; update it by hand');
       const saved = await saveItem(a, item, item ? { ...item, password }
         : { name: new URL(origin).hostname, username, password, totp: '', notes: '', uris: [origin] }, valid);
       if (!saved) return close();
@@ -953,9 +1037,10 @@ function saveView() {
       close();
     },
   }, 'Never');
-  app.replaceChildren(
+  render(
     h('div', { className: 'bar' }, h('span', { className: 'brand' }, 'BW Lite')),
-    h('p', {}, kind === 'add' ? `Save the login${username ? ` for ${username}` : ''}?` : `Update the password for ${username || 'this login'}?`),
+    h('p', {}, kind === 'add' ? `Save the login${username ? ` for ${username}` : ''}?` : `Update the password for ${new Set(choices.map((c) => c.username)).size > 1 ? 'which login' : (choices.length ? choices[0].username : username) || 'this login'}?`),
+    choices.length === 1 && h('p', { className: 'muted' }, label(choices[0])), which && field('Login', which),
     h('div', { className: 'inline' }, target, save, never, h('button', { onclick: close }, 'Not now')), err);
 }
 
@@ -966,4 +1051,4 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-start().catch((e) => mode === 'save' ? closeSave() : app.replaceChildren(h('p', { className: 'err' }, e?.message || String(e))));
+start().catch((e) => mode === 'save' ? closeSave() : render(h('p', { className: 'err' }, e?.message || String(e))));

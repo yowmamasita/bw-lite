@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 10
     services:
       vaultwarden:
-        image: vaultwarden/server:1.37.4
+        image: vaultwarden/server:1.38.0
         ports: ['8099:80']
         env:
           I_REALLY_WANT_VOLATILE_STORAGE: 'true'
@@ -35,9 +35,13 @@ jobs:
       - name: Offline and integration tests
         run: node test.mjs --integration
       - name: Build
-        run: ./pack.sh
-      - name: Lint for Firefox
-        run: npx --yes web-ext@10.8.0 lint --source-dir dist/firefox
+        run: ./pack.sh && node test.mjs --package
+      - name: The extension in Chrome and Firefox
+        run: |
+          CHROME=$(which google-chrome)
+          FIREFOX=$(which firefox)
+          export CHROME FIREFOX
+          node test-browser.mjs
       - uses: actions/upload-artifact@v7
         with:
           name: dist

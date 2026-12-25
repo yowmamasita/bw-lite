@@ -1,4 +1,5 @@
 // Bitwarden protocol: key derivation, EncString crypto, API calls, TOTP. No chrome.* here so it runs in Node tests too.
+import { argon2id } from './argon2.js';
 import { PUBLIC_SUFFIX_LIST } from './vendor/public_suffix_list.js';
 const subtle = crypto.subtle, te = new TextEncoder(), td = new TextDecoder();
 const CLIENT = { 'Device-Type': '2', 'Bitwarden-Client-Name': 'browser', 'Bitwarden-Client-Version': '2025.10.0' };
@@ -29,21 +30,16 @@ export function urls(server) {
 
 // --- keys ---------------------------------------------------------------
 
+// kdf.salt: what the server says the account is salted with; without one it is the email.
 export async function makeMasterKey(password, email, kdf) {
-  const salt = te.encode(email.trim().toLowerCase());
+  const salt = te.encode(kdf.salt || email.trim().toLowerCase());
   if (kdf.kdf === 0) {
     const k = await subtle.importKey('raw', te.encode(password), 'PBKDF2', false, ['deriveBits']);
     return new Uint8Array(await subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: kdf.kdfIterations }, k, 256));
   }
   if (kdf.kdf === 1) {
-    if (!globalThis.hashwasm) { // loaded on demand so PBKDF2 accounts never pay for it
-      await new Promise((resolve, reject) =>
-        document.head.append(Object.assign(document.createElement('script'), { src: 'vendor/argon2.umd.min.js', onload: resolve, onerror: reject })));
-    }
-    return globalThis.hashwasm.argon2id({
-      password, salt: await sha256(salt), iterations: kdf.kdfIterations, memorySize: kdf.kdfMemory * 1024,
-      parallelism: kdf.kdfParallelism, hashLength: 32, outputType: 'binary',
-    });
+    return argon2id(te.encode(password), await sha256(salt), {
+      iterations: kdf.kdfIterations, memory: kdf.kdfMemory * 1024, parallelism: kdf.kdfParallelism });
   }
   throw new Error(`Unsupported KDF ${kdf.kdf}`);
 }
@@ -58,6 +54,10 @@ export const stretch = async (mk) => concat(await hmac(mk, concat(te.encode('enc
 
 // --- EncString (type 2: AES-256-CBC + HMAC-SHA256; type 4: RSA-OAEP-SHA1) ---
 
+// Accounts made or upgraded since late 2026 (Bitwarden, Vaultwarden 1.38) use type 7. Servers refuse them to clients that say
+// they are older than 2026.10.1, so don't raise the version in CLIENT before this file can open and write type 7.
+export const V2 = "This account uses Bitwarden's new encryption (V2), which BW Lite can't open yet";
+
 // Imported CryptoKeys per key object: a vault decrypt reuses the same few keys thousands of times.
 const keyCache = new WeakMap();
 function cryptoKeys(key) {
@@ -70,6 +70,7 @@ function cryptoKeys(key) {
 
 export async function decrypt(s, key) {
   const [type, rest] = [s.slice(0, s.indexOf('.')), s.slice(s.indexOf('.') + 1)];
+  if (type === '7') throw new Error(V2);
   if (type !== '2') throw new Error(`Unsupported EncString type ${type}`);
   const [iv, ct, mac] = rest.split('|').map(unb64);
   const [aes, hmacKey] = await cryptoKeys(key);
@@ -103,7 +104,7 @@ export async function prelogin(server, email) {
   const { identity, api } = urls(server);
   for (const base of [identity, api]) {
     const r = await post(`${base}/accounts/prelogin`, JSON.stringify({ email }), { 'Content-Type': 'application/json' });
-    if (r.ok) return { kdf: r.json.kdf, kdfIterations: r.json.kdfIterations, kdfMemory: r.json.kdfMemory, kdfParallelism: r.json.kdfParallelism };
+    if (r.ok) return { kdf: r.json.kdf, kdfIterations: r.json.kdfIterations, kdfMemory: r.json.kdfMemory, kdfParallelism: r.json.kdfParallelism, ...(r.json.salt && { salt: r.json.salt }) };
   }
   throw new Error('Could not reach the server (prelogin failed)');
 }
@@ -122,7 +123,7 @@ export async function login(server, email, password, deviceId, code, remember) {
   if (code?.kind === '2fa') body.append('twoFactorToken', code.value), body.append('twoFactorProvider', '0'), body.append('twoFactorRemember', '1');
   else if (remember) body.append('twoFactorToken', remember), body.append('twoFactorProvider', '5'); // 5 = remember; a stale one gets the 2FA prompt again
   if (code?.kind === 'device') body.append('newDeviceOtp', code.value);
-  const authEmail = btoa(email).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const authEmail = b64(te.encode(email)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const r = await post(`${urls(server).identity}/connect/token`, body, { 'Content-Type': 'application/x-www-form-urlencoded', 'Auth-Email': authEmail });
   const j = r.json;
   if (!r.ok) {
@@ -132,7 +133,8 @@ export async function login(server, email, password, deviceId, code, remember) {
       throw Object.assign(new Error('Authenticator code'), { need: '2fa' });
     }
     if (/new device/i.test(JSON.stringify(j))) throw Object.assign(new Error('Code emailed to you'), { need: 'device' });
-    throw new Error(j.ErrorModel?.Message || j.errorModel?.message || j.message || j.error_description || `Login failed (${r.status})`);
+    const message = j.ErrorModel?.Message || j.errorModel?.message || j.message || j.error_description || `Login failed (${r.status})`;
+    throw new Error(/^please update your app/i.test(message) ? V2 : message);
   }
   const protectedKey = j.Key || j.key;
   return { kdf, protectedKey, userKey: await decrypt(protectedKey, await stretch(mk)), tokens: tokens(j), twoFactorToken: j.TwoFactorToken || j.twoFactorToken };
@@ -159,6 +161,7 @@ export async function api(s, path, method = 'GET', body) {
   if (Date.now() > s.tokens.expires - 60e3) await s.onTokens?.((s.tokens = await refresh(s.server, s.tokens.refresh)));
   const r = await fetch(urls(s.server).api + path, {
     method, body: body && JSON.stringify(body),
+    cache: 'no-store', // nothing of it on disk, and Chrome downloads two vaults of one server at the same time
     headers: { ...CLIENT, Authorization: `Bearer ${s.tokens.access}`, ...(body && { 'Content-Type': 'application/json' }) },
   });
   if (!r.ok) throw new Error(`${method} ${path} failed (${r.status}): ${(await r.text()).slice(0, 200)}`);
@@ -174,9 +177,15 @@ const collator = new Intl.Collator();
 export async function decryptVault(sync, userKey, prev) {
   const priv = sync.profile.privateKey && (await decrypt(sync.profile.privateKey, userKey));
   const orgKeys = {};
-  for (const o of sync.profile.organizations || []) if (o.key) orgKeys[o.id] = await rsaDecrypt(o.key, priv);
+  for (const o of sync.profile.organizations || []) if (o.key) {
+    try { orgKeys[o.id] = await rsaDecrypt(o.key, priv); } catch (e) { console.warn('Skipping organization', o.id, e); } // its logins fail below; the rest open
+  }
   const out = await Promise.all(sync.ciphers.filter((c) => c.type === 1 && !c.deletedDate).map(async (c) => {
-    if (prev?.get(c.id)?.rev === c.revisionDate) return prev.get(c.id);
+    const old = prev?.get(c.id), no = (x) => (x === false ? false : undefined); // undefined keeps the cached JSON small
+    const viewPassword = no(c.viewPassword), edit = no(c.edit);
+    // one of an organization that can't be opened now is left out: it could be seen, but not edited or filled
+    const open = !c.organizationId || orgKeys[c.organizationId];
+    if (open && old?.rev === c.revisionDate && old.viewPassword === viewPassword && old.edit === edit) return old; // a permission change leaves revisionDate alone
     try {
       const key = c.key ? await decrypt(c.key, orgKeys[c.organizationId] || userKey) : orgKeys[c.organizationId] || userKey;
       const l = c.login || {};
@@ -186,7 +195,7 @@ export async function decryptVault(sync, userKey, prev) {
         Object.fromEntries(await Promise.all(PASSKEY_FIELDS.map(async (k) => [k, await decStr(f[k], key)]))))) : undefined;
       const m = l.uris?.some((u) => u.match != null) ? l.uris.map((u) => u.match) : undefined; // per-URI match type, when any is set
       return { id: c.id, rev: c.revisionDate, raw: c, key, name, notes, username, password, totp, uris, m, passkeys,
-        reprompt: c.reprompt === 1 || undefined, viewPassword: c.viewPassword === false ? false : undefined }; // undefined keeps the cached JSON small
+        reprompt: c.reprompt === 1 || undefined, viewPassword, edit };
     } catch (e) {
       console.warn('Skipping undecryptable item', c.id, e);
     }
@@ -200,6 +209,8 @@ export async function saveCipher(s, userKey, item, v) {
   if (item?.raw?.edit === false) throw new Error('This login is read-only');
   if (item && (!item.raw || typeof item.raw !== 'object' || !item.id)) throw new Error('Login data is incomplete; sync and try again');
   if (!v || !Array.isArray(v.uris)) throw new Error('Login URLs are invalid');
+  // Upgraded to V2 in another app while logged in here: the server would take what the old key encrypts, and no app could open it.
+  if ((await api(s, '/accounts/profile')).privateKey?.startsWith('7.')) throw new Error(V2);
   const key = item?.key || userKey;
   const e = (x) => (x ? encrypt(x, key) : null);
   const c = item ? structuredClone(item.raw) : { type: 1, organizationId: null, folderId: null, favorite: false, reprompt: 0, login: {} };
@@ -212,12 +223,18 @@ export async function saveCipher(s, userKey, item, v) {
   c.name = await e(v.name);
   c.notes = await e(v.notes);
   Object.assign(c.login, { username: await e(v.username), password: await e(v.password), totp: await e(v.totp) });
+  const old = item?.uris || [];
+  // Which old URL each one was, for its match type (a URL can be listed twice): the same one in the same place, else the same
+  // one elsewhere (a copy takes its rule too), else it is an edit of the one in its place, if that one is not still listed.
+  const from = v.uris.map((u, n) => (old[n] === u ? n : -1));
+  v.uris.forEach((u, n) => { if (from[n] < 0) from[n] = old.findIndex((o, i) => o === u && !from.includes(i)); });
+  v.uris.forEach((u, n) => { if (from[n] < 0) from[n] = old.indexOf(u); });
+  v.uris.forEach((u, n) => { if (from[n] < 0 && n < old.length && !from.includes(n)) from[n] = n; });
   c.login.uris = await Promise.all(v.uris.map(async (u, n) => {
-    const i = item?.uris.indexOf(u) ?? -1; // an edited URL keeps the match type of the one in its place
     return {
       uri: await encrypt(u, key),
       uriChecksum: await encrypt(b64(await sha256(u)), key), // official clients drop a URI whose checksum doesn't match
-      match: item?.raw.login?.uris?.[i >= 0 ? i : n]?.match ?? null,
+      match: item?.raw.login?.uris?.[from[n]]?.match ?? null,
     };
   }));
   // one passkey per login, as in the official clients: saving one replaces the old
@@ -239,6 +256,7 @@ export const deleteCipher = (s, id) => api(s, `/ciphers/${id}/delete`, 'PUT');
 const psl = (() => {
   const exact = new Set(), wildcard = new Set(), exception = new Set();
   const idna = (rule) => {
+    if (/^[\x21-\x7e]+$/.test(rule)) return rule.toLowerCase(); // nearly all of them; building 10,000 URLs is slow
     const prefix = rule.startsWith('!') ? '!' : rule.startsWith('*.') ? '*.' : '';
     const body = rule.slice(prefix === '!' ? 1 : prefix === '*.' ? 2 : 0);
     try { return `${prefix}${new URL(`https://${body}`).hostname.toLowerCase().replace(/\.$/, '')}`; } catch { return rule.toLowerCase(); }

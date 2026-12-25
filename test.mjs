@@ -3,14 +3,49 @@
 //   node test.mjs --integration
 import assert from 'node:assert/strict';
 import nodeCrypto from 'node:crypto';
-import { createRequire } from 'node:module';
-import { readFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import vm from 'node:vm';
 import * as bw from './bw.js';
+import { argon2id, blake2b } from './argon2.js';
 import { mutateAccounts, withStateLock } from './coord.js';
 import { fillTab } from './autofill.js';
+import { chrome as submitChrome, firefox as submitFirefox } from './store.mjs';
 
-globalThis.hashwasm = createRequire(import.meta.url)('./vendor/argon2.umd.min.js');
+
+// --package: everything the built extensions refer to is in them (after ./pack.sh)
+if (process.argv.includes('--package')) {
+  for (const dir of ['dist/bw-lite', 'dist/firefox']) {
+    const m = JSON.parse(await readFile(`${dir}/manifest.json`, 'utf8')), seen = new Set();
+    const visit = async (path) => {
+      if (seen.has(path)) return;
+      seen.add(path);
+      await access(join(dir, path)).catch(() => assert.fail(`${dir} has no ${path}`));
+      if (!/\.(js|html)$/.test(path)) return;
+      const text = await readFile(join(dir, path), 'utf8');
+      const refs = path.endsWith('.html') ? text.matchAll(/(?:src|href)="([^"]+)"/g) : text.matchAll(/^(?:import|export)\b[^;]*?from '([^']+)'/gm);
+      for (const [, ref] of refs) {
+        assert.ok(!/^\w+:/.test(ref) && (path.endsWith('.html') || ref.startsWith('.')), `${path} loads ${ref}, which isn't ours`);
+        await visit(join(dirname(path), ref));
+      }
+    };
+    // what the stores refuse a manifest for; Mozilla runs its full linter on every upload
+    assert.equal(m.manifest_version, 3);
+    assert.ok(m.name && m.name.length <= 45 && m.description && m.description.length <= 132, 'name and description');
+    assert.match(m.version, /^(0|[1-9]\d{0,8})(\.(0|[1-9]\d{0,8})){1,3}$/);
+    const gecko = m.browser_specific_settings.gecko;
+    assert.ok(/^[\w.-]+@[\w.-]+$/.test(gecko.id) && gecko.strict_min_version && gecko.data_collection_permissions.required.length, 'Firefox settings');
+    const b = m.background;
+    assert.deepEqual(b.service_worker ? [b.service_worker] : b.scripts, ['background.js']);
+    assert.equal('service_worker' in b, dir === 'dist/bw-lite', 'Firefox has no service worker');
+    for (const path of [m.action.default_popup, 'background.js', 'LICENSE', ...Object.values(m.icons), ...Object.values(m.action.default_icon),
+      ...m.content_scripts.flatMap((c) => c.js)]) await visit(path);
+    assert.ok(seen.has('argon2.js') && seen.has('popup.js'), 'imports are followed');
+  }
+  console.log('packages ok');
+  process.exit(0);
+}
 const SERVER = process.env.SERVER || 'http://localhost:8099';
 const PASSWORD = 'correct horse battery staple';
 
@@ -26,14 +61,73 @@ await assert.rejects(bw.totp('otpauth://totp/x?secret=&digits=6'), /secret/i);
 const k = crypto.getRandomValues(new Uint8Array(64));
 assert.equal(new TextDecoder().decode(await bw.decrypt(await bw.encrypt('héllo', k), k)), 'héllo');
 await assert.rejects(bw.decrypt(await bw.encrypt('x', k), crypto.getRandomValues(new Uint8Array(64))), /MAC mismatch/);
+// BLAKE2b and Argon2id against fixed vectors, then against Node's own versions (Argon2 is in Node 24.7+)
+const hex = (b) => Buffer.from(b).toString('hex');
+for (const n of [0, 1, 127, 128, 129, 256, 257, 1000]) {
+  const data = nodeCrypto.randomBytes(n);
+  assert.equal(hex(blake2b(data)), nodeCrypto.createHash('blake2b512').update(data).digest('hex'), `blake2b of ${n} bytes`);
+}
+assert.throws(() => blake2b(new Uint8Array(1), 65), /length/);
+const kdfHex = async (password, kdfIterations, kdfMemory, kdfParallelism) =>
+  hex(await bw.makeMasterKey(password, ' Me@Example.com', { kdf: 1, kdfIterations, kdfMemory, kdfParallelism }));
+// made with hash-wasm 4.12.0, which releases up to 0.4.1 used
+assert.equal(await kdfHex('correct horse battery staple', 3, 64, 4), 'c18768650762e76731e33a65360fe867dfa1322927c11201ad7ee2ec8a2a2b00');
+assert.equal(await kdfHex('correct horse battery staple', 2, 16, 1), '372e697c9cdf776756e46b32d047af8b5d491ba65efd2e399e81b1171b32a5c7');
+assert.equal(await kdfHex('pässwörd 🔑', 6, 32, 3), 'bb654da0ddf401af163bb18f8fe4d648dec9a71d661e25780378f46a8f677d0c');
+assert.equal(await kdfHex('e\u0301', 2, 16, 1), '646978b46957c4a785292e82e976b5a54f2c5c81e06f38955f1d7b8dea53a400');
+assert.deepEqual((await Promise.all([kdfHex('a', 2, 16, 1), kdfHex('b', 3, 17, 4)])), [await kdfHex('a', 2, 16, 1), await kdfHex('b', 3, 17, 4)],
+  'the popup unlocks several accounts at once');
+if (nodeCrypto.argon2Sync) {
+  const salt = nodeCrypto.randomBytes(32);
+  for (const parallelism of [1, 2, 3, 5, 16]) for (const extra of [0, 7, 131 * parallelism]) for (const iterations of [1, 2, 3]) {
+    for (const [password, length] of [['', 32], ['pässwörd 🔑', 32], ['x'.repeat(300), 100]]) {
+      const memory = 8 * parallelism + extra, message = Buffer.from(password);
+      assert.equal(hex(await argon2id(message, salt, { iterations, memory, parallelism, length })),
+        nodeCrypto.argon2Sync('argon2id', { message, nonce: salt, parallelism, tagLength: length, memory, passes: iterations }).toString('hex'),
+        `argon2id p=${parallelism} m=${memory} t=${iterations}`);
+    }
+  }
+} else console.log('no native Argon2 in this Node: fixed vectors only');
+for (const bad of [{ iterations: 0 }, { memory: 31 }, { parallelism: 0 }, { iterations: undefined }, { memory: NaN }, { memory: 64.5 }, { memory: 4096 * 1024 }, { length: 3 }]) {
+  await assert.rejects(argon2id(new Uint8Array(8), new Uint8Array(32), { iterations: 1, memory: 64, parallelism: 4, ...bad }), /Bad Argon2 settings/);
+}
+console.log('argon2id ok');
 const jwt = `x.${Buffer.from(JSON.stringify({ sub: 'user' })).toString('base64url')}.x`;
 const oldFetch = globalThis.fetch;
 let savedBody;
-globalThis.fetch = async (_url, options) => (savedBody = JSON.parse(options.body), { ok: true, text: async () => JSON.stringify({ id: 'saved' }) });
+globalThis.fetch = async (_url, options) => (options.body && (savedBody = JSON.parse(options.body)), { ok: true, text: async () => JSON.stringify({ id: 'saved' }) });
 const rawUnknown = { id: 'raw', revisionDate: '1', type: 1, data: { opaque: 'keep' }, login: {} };
 await bw.saveCipher({ server: 'https://vault.example', tokens: { access: jwt, expires: Date.now() + 60e3 } }, k,
   { id: 'raw', raw: rawUnknown, key: k, password: 'old', uris: [] },
   { name: 'Name', username: 'u', password: 'new', totp: '', notes: '', uris: [] });
+{ // attachments go back with their keys, in the form the server takes them
+  const raw = { id: 'att', revisionDate: '1', type: 1, login: {}, attachments: [{ id: 'f1', fileName: '2.name', key: '2.key', url: 'x', size: '1' }] };
+  const kept = savedBody;
+  await bw.saveCipher({ server: 'https://vault.example', tokens: { access: jwt, expires: Date.now() + 60e3 } }, k,
+    { id: 'att', raw, key: k, uris: [] }, { name: 'Name', username: '', password: '', totp: '', notes: '', uris: [] });
+  assert.deepEqual([savedBody.attachments2, savedBody.attachments], [{ f1: { fileName: '2.name', key: '2.key' } }, undefined]);
+  savedBody = kept;
+}
+{ // logins that can't work say why
+  const answer = (status, j) => ({ ok: status === 200, status, json: async () => j, text: async () => JSON.stringify(j) });
+  globalThis.fetch = async () => answer(502, {});
+  await assert.rejects(bw.login('https://vault.example', 'a@b.c', 'pw', 'd'), /Could not reach the server/);
+  globalThis.fetch = async (u) => (String(u).includes('prelogin') ? answer(200, { kdf: 0, kdfIterations: 5000 }) : answer(400, { TwoFactorProviders2: { 7: null } }));
+  await assert.rejects(bw.login('https://vault.example', 'a@b.c', 'pw', 'd'), /Only authenticator-app 2FA/);
+  { // the server's salt is used, now and when unlocking later; an email outside Latin-1 can log in
+    const kdf = { kdf: 0, kdfIterations: 5000 }, mail = 'zoë.łukasz@site.example', key = crypto.getRandomValues(new Uint8Array(64));
+    const protectedKey = await bw.encrypt(key, await bw.stretch(await bw.makeMasterKey('pw', 'old@site.example', kdf)));
+    let sent;
+    globalThis.fetch = async (u, o) => (String(u).includes('prelogin') ? answer(200, { ...kdf, salt: 'old@site.example' })
+      : (sent = o.headers['Auth-Email'], answer(200, { Key: protectedKey, access_token: 'a', refresh_token: 'r', expires_in: 3600 })));
+    const r = await bw.login('https://vault.example', mail, 'pw', 'd');
+    assert.deepEqual(r.userKey, key, 'salt from the server');
+    assert.deepEqual(await bw.unlock('pw', mail, r.kdf, r.protectedKey), key, 'and it is kept for unlocking');
+    assert.equal(Buffer.from(sent, 'base64url').toString(), mail);
+  }
+  globalThis.fetch = async (u) => (String(u).includes('prelogin') ? answer(200, { kdf: 0, kdfIterations: 5000 }) : answer(400, { ErrorModel: { Message: 'Please update your app to continue using Bitwarden' } }));
+  await assert.rejects(bw.login('https://vault.example', 'a@b.c', 'pw', 'd'), /new encryption \(V2\)/, 'updating BW Lite would not help');
+}
 globalThis.fetch = oldFetch;
 assert.deepEqual(savedBody.data, { opaque: 'keep' }, 'unknown cipher fields survive an edit');
 assert.equal(savedBody.lastKnownRevisionDate, '1', 'edits keep the revision captured by the form for optimistic concurrency');
@@ -102,7 +196,7 @@ assert.deepEqual(bw.forSite(grouped, 'https://shared.example/', (i) => perVaultE
 { // an edited URL keeps the match type of the URL in its place
   const k = crypto.getRandomValues(new Uint8Array(64)), realFetch = globalThis.fetch;
   let body;
-  globalThis.fetch = async (_, o) => ((body = JSON.parse(o.body)), { ok: true, text: async () => '{}' });
+  globalThis.fetch = async (_, o) => (o.body && (body = JSON.parse(o.body)), { ok: true, text: async () => '{}' });
   const s = { server: 'https://vault.example', tokens: { access: `x.${btoa('{"sub":"u"}')}.y`, expires: Infinity } };
   const old = { id: 'c', key: k, uris: ['https://old.example'], raw: { id: 'c', login: { uris: [{ uri: '2.x', match: 3 }] } } };
   await bw.saveCipher(s, k, old, { name: 'n', uris: ['https://new.example'] }).finally(() => (globalThis.fetch = realFetch));
@@ -217,6 +311,7 @@ assert.equal(JSON.stringify(bridgePosts.at(-1).m), JSON.stringify({ bwliteRes: '
 console.log('bridge boundary checks ok');
 
 // Minimal Chrome storage/runtime harness for service-worker regressions; no browser or Docker is needed.
+let windowClosed;
 const changesListeners = [], runtimeListeners = [], tabUpdates = [], sentTabs = [], createdWindows = [];
 const makeArea = (area) => {
   const data = new Map();
@@ -242,7 +337,7 @@ globalThis.chrome = {
     sendMessage: async (...args) => sentTabs.push(args),
     onUpdated: { addListener: (fn) => tabUpdates.push(fn) }, onRemoved: { addListener: () => {} },
   },
-  windows: { create: async (o) => createdWindows.push(o), update: async () => {} },
+  windows: { create: async (o) => ({ id: createdWindows.push(o) }), update: async () => {}, get: async () => ({}), onRemoved: { addListener: (fn) => (windowClosed = fn) } },
   runtime: { onMessage: { addListener: (fn) => runtimeListeners.push(fn) } },
   scripting: { executeScript: async () => [] },
 };
@@ -282,6 +377,19 @@ await sessionStore.set({ 'b:list': JSON.stringify([{ id: 'b1', name: 'B', userna
 const badTotpFill = await sendRuntime({ bwliteFillKey: 'b:b1' }, { tab: { id: 1 }, url: 'https://two.example/login' });
 assert.equal(badTotpFill.password, 'p', 'bad TOTP does not suppress password fill');
 assert.equal(badTotpFill.code, null, 'bad TOTP is omitted from the clipboard payload');
+{ // a sync that lands while the fill is being prepared
+  const get = sessionStore.get;
+  sessionStore.get = async (k) => {
+    const was = await get.call(sessionStore, k);
+    if (k !== 'b:key') return was;
+    sessionStore.get = get;
+    await sessionStore.set({ 'b:list': JSON.stringify([{ id: 'b1', name: 'B', username: 'b', password: 'newer', uris: ['https://two.example'] }]) });
+    return was;
+  };
+  const page = { tab: { id: 1 }, url: 'https://two.example/login' };
+  assert.equal(await sendRuntime({ bwliteFillKey: 'b:b1' }, page), null, 'a password replaced meanwhile is not filled');
+  assert.equal((await sendRuntime({ bwliteFillKey: 'b:b1' }, page)).password, 'newer');
+}
 await Promise.all([
   sendRuntime({ bwliteUsed: { a: 'b', id: 'b1' } }, {}),
   sendRuntime({ bwliteUsed: { a: 'b', id: 'b2' } }, {}),
@@ -328,14 +436,58 @@ await sendRuntime({ bwliteReq: 'rp-cable', kind: 'get', options: { challenge: 'c
 await sendRuntime({ bwliteReq: 'rp-noparams', kind: 'create', options: create({ pubKeyCredParams: [] }) },
   { origin: 'https://login.github.io', tab: { id: 5 }, url: 'https://login.github.io/' });
 assert.equal(createdWindows.length, windowsBeforeL3 + 2, 'unknown transports and empty pubKeyCredParams open BW Lite');
+const pending = () => [...sessionStore.data.values()].filter((v) => v?.tabId === 5).length;
+assert.equal(pending(), 1);
+await windowClosed(createdWindows.length + 100); // some other window
+assert.equal(pending(), 1);
+await windowClosed(createdWindows.length); // tab 5's
+assert.equal(pending(), 0, 'closing a passkey window frees its tab');
 for (const k of sessionStore.data.keys()) if (k.startsWith('pk:')) sessionStore.data.delete(k);
 const before = sentTabs.length;
 await sendRuntime({ bwliteSubmit: { username: 'alice', password: '' } }, { tab: { id: 7 }, url: 'https://one.example/login' });
 await sessionStore.set({ 'b:list': JSON.stringify([{ id: 'b1', name: 'B', username: 'bob', password: 'old', uris: ['https://two.example'] }]) });
-await sendRuntime({ bwliteSubmit: { username: '', password: 'secret' } }, { tab: { id: 7 }, url: 'https://two.example/login' });
+await sendRuntime({ bwliteSubmit: { username: '', password: 'secret', old: 'old' } }, { tab: { id: 7 }, url: 'https://two.example/login' });
 await tabUpdates[0](7, { status: 'complete' }, { id: 7, url: 'https://two.example/home', status: 'complete' });
 assert.ok(sentTabs.length > before, 'the current-origin login can create a save offer');
-const offerKey = sentTabs.at(-1)[1].bwliteBar;
+{ // a failed login, then another account by its number
+  const page = { tab: { id: 9 }, frameId: 0, url: 'https://two.example/login' };
+  const pending = () => sessionStore.data.get('pending:9');
+  await sendRuntime({ bwliteSubmit: { username: 'frank', password: 'wrong' } }, page);
+  await sendRuntime({ bwliteSubmit: { username: '12345678', password: '', guess: true } }, page);
+  assert.equal(pending().offer.username, 'frank', 'a code after the password keeps the offer');
+  await sendRuntime({ bwliteSubmit: { username: '', password: 'theirs' } }, page);
+  assert.equal(pending().offer, undefined, 'a password after a code or a number is not given to anyone');
+  await sendRuntime({ bwliteSubmit: { username: '', password: 'theirs' } }, page);
+  assert.equal(pending().offer, undefined, 'nor when it is sent again (Show, then Sign in)');
+  await sendRuntime({ bwliteSubmit: { username: 'frank', password: 'wrong' } }, page);
+  assert.ok(pending().offer);
+  await sendRuntime({ bwliteSubmit: { username: 'frank', password: '445566', unsure: true } }, page);
+  assert.equal(pending().offer, undefined, 'an unclear password drops the offer');
+  await sendRuntime({ bwliteSubmit: { username: 'frank', password: 'wrong' } }, page);
+  await sendRuntime({ bwliteSubmit: { username: '12345678', password: '', guess: false } }, page);
+  await sendRuntime({ bwliteSubmit: { username: '', password: 'theirs' } }, page);
+  assert.deepEqual([pending().offer.username, pending().offer.password], ['12345678', 'theirs'], 'a number in a username field is a username');
+  await sessionStore.remove('pending:9');
+}
+{ // a login in a frame: the page around it may have moved on before the offer was stored, or not at all yet
+  const get = chrome.tabs.get, bars = () => sentTabs.filter(([id, m]) => id === 8 && m.bwliteBar).length;
+  chrome.tabs.get = async (id) => ({ id, url: 'https://two.example/home', status: 'complete' });
+  const submit = (at) => sendRuntime({ bwliteSubmit: { username: 'eve', password: 'pw', href: 'https://two.example/frame' } },
+    { tab: { id: 8, url: at }, frameId: 3, url: 'https://two.example/frame' });
+  await submit('https://two.example/home');
+  assert.equal(bars(), 0, 'nothing moved yet');
+  await sessionStore.remove('pending:8');
+  const looked = submit('https://two.example/login'); // a click on Show, and the page moved on before that was stored
+  await Promise.all([looked, sendRuntime({ bwliteSubmit: { username: '', password: '', onlyShown: true } }, { tab: { id: 8, url: 'https://two.example/login' }, frameId: 3, url: 'https://two.example/frame' })]);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(bars(), 0, 'only shown');
+  await submit('https://two.example/login');
+  await new Promise((r) => setTimeout(r, 20)); // it is offered after what the tab sent since
+  assert.equal(bars(), 1, 'moved on already');
+  chrome.tabs.get = get;
+  sentTabs.splice(sentTabs.findIndex(([id]) => id === 8), 1);
+}
+const offerKey = sentTabs.findLast(([id, m]) => id === 7 && m.bwliteBar)[1].bwliteBar;
 assert.equal((await sessionStore.get(`save:${offerKey}`))[`save:${offerKey}`].username, 'bob', 'a previous origin username must not leak into the offer');
 assert.equal((await sessionStore.get(`save:${offerKey}`))[`save:${offerKey}`].tabId, 7, 'save offer is tied to its tab');
 assert.equal((await sendRuntime({ bwliteSaveOpen: offerKey }, { tab: { id: 8 }, frameId: 0, url: 'https://two.example/home' })).fallback, true,
@@ -358,9 +510,215 @@ assert.equal(sentTabs.length, subBefore + 1, 'a sign-in that lands on another su
 const subKey = sentTabs.at(-1)[1].bwliteBar;
 assert.equal(sessionStore.data.get(`save:${subKey}`).username, 'carol', 'a two-step login keeps its username');
 assert.equal(sessionStore.data.get(`save:${subKey}`).origin, 'https://login.two.example', 'the offer saves the sign-in page');
-assert.equal(sessionStore.data.has('pending:7'), false, 'a pending login is offered once');
+assert.deepEqual([sessionStore.data.get('pending:7').offer, JSON.stringify(sessionStore.data.get('pending:7')).includes('pw2')], [undefined, false], 'a pending login is offered once');
 assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, frameId: 0, url: 'https://two.example/home' })).opened, true,
   'the save offer opens from another page of the same site');
+{ // offers go nowhere once they are old or the tab is on another site, and are dropped either way
+  const submit = () => sendRuntime({ bwliteSubmit: { username: 'gone', password: 'pw' } }, { tab: { id: 11 }, url: 'https://two.example/login' });
+  const get = chrome.tabs.get;
+  const loaded = (url) => { const at = { id: 11, url, status: 'complete' }; chrome.tabs.get = async () => at; return tabUpdates[0](11, { status: 'complete' }, at); };
+  const n = sentTabs.length;
+  await submit();
+  await loaded('https://elsewhere.example/');
+  await submit();
+  await sessionStore.set({ 'pending:11': { ...sessionStore.data.get('pending:11'), at: Date.now() - 61e3 } });
+  await loaded('https://two.example/home');
+  assert.equal(sentTabs.length, n);
+  assert.equal(sessionStore.data.get('pending:11').offer, undefined);
+  chrome.tabs.get = get;
+}
+{ // "Never lock" after a browser restart: reading the vault from disk changes storage, which must not drop the offer
+  const key = new Uint8Array(64).fill(5);
+  await localStore.set({ accounts: [{ id: 'n', label: 'N', persistKey: bw.b64(key) }],
+    'n:index4': await bw.encrypt(JSON.stringify([{ id: 'n1', name: 'N', username: 'kept', password: 'p', uris: ['https://two.example'] }]), key) });
+  await sessionStore.clear();
+  await sendRuntime({ bwliteSubmit: { username: 'after-restart', password: 'pw' } }, { tab: { id: 12 }, url: 'https://two.example/login' });
+  assert.equal(sessionStore.data.get('pending:12')?.offer?.username, 'after-restart');
+  assert.ok(sessionStore.data.get('n:list'), 'and the vault is open');
+}
+{ // What is offered to be saved, as background.js describes it. Each row starts afresh; the result is what the next page shows.
+  const A = { id: 'A', username: 'alice', password: 'pw-a' }, B = { id: 'B', username: 'bob', password: 'pw-b' };
+  const next = 'next', wait = 'wait'; // the page moved on; more than a minute passed
+  const send = (username, password, more) => ({ username, password, ...more }), change = (username, old, password) => send(username, password, { old });
+  const shown = send('', '', { onlyShown: true }), unfinished = send('', '', { unfinished: true }), unclear = send('', '1234', { unsure: true });
+  const none = null, add = (username, password) => `add ${username} ${password}`, update = (ids, password) => `update ${ids} ${password}`;
+  const rows = [
+    // a sign-in with its username
+    ['new site', [], [send('alice', 'x')], add('alice', 'x')],
+    ['new site, no username', [], [send('', 'x')], add('', 'x')],
+    ['another username', [A], [send('carol', 'x')], add('carol', 'x')],
+    ['a new password', [A, B], [send('alice', 'x')], update('A', 'x')],
+    ['the case of a username', [A], [send('Alice', 'x')], update('A', 'x')],
+    ['the saved password', [A], [send('alice', 'pw-a')], none],
+    ["someone else's password, with the username", [A, B], [send('alice', 'pw-b')], update('A', 'pw-b')],
+    ['two logins with one username', [A, { ...A, id: 'A2', password: 'pw-2' }], [send('alice', 'x')], update('A,A2', 'x')],
+    ['one of them has the password', [A, { ...A, id: 'A2', password: 'pw-2' }], [send('alice', 'pw-2')], none],
+    ['a read-only login', [{ ...A, edit: false }], [send('alice', 'x')], none],
+    ['one of two is read-only', [{ ...A, edit: false }, { ...A, id: 'A2' }], [send('alice', 'x')], update('A2', 'x')],
+    // without
+    ['no username, one saved', [A], [send('', 'x')], none],
+    ['no username, a saved password', [A, B], [send('', 'pw-b')], none],
+    // two steps
+    ['two steps', [A], [send('alice', ''), send('', 'x')], update('A', 'x')],
+    ['two steps, new', [A], [send('carol', ''), next, send('', 'x')], add('carol', 'x')],
+    ['two steps, too slow', [A], [send('bob', ''), wait, send('', 'x')], none],
+    ["two steps, someone else's password filled", [A, B], [send('alice', ''), next, send('', 'pw-b')], none],
+    ['two steps, corrected username', [A, B], [send('alice', ''), send('bob', ''), send('', 'x')], update('B', 'x')],
+    ['only a username', [A], [send('alice', '')], none],
+    // again
+    ['a second try', [A], [send('alice', 'typo'), send('alice', 'x')], update('A', 'x')],
+    ['a second try, saved', [A], [send('alice', 'typo'), send('alice', 'pw-a')], none],
+    ['a second try on a new page, saved', [A], [send('alice', 'typo'), next, send('alice', 'pw-a')], none],
+    ['a corrected username', [], [send('typo', 'x'), send('alice', 'x')], add('alice', 'x')],
+    ['a password on its own after an offer', [A], [send('alice', 'x'), next, send('', 'y')], none],
+    ['a username after an offer', [A, B], [send('alice', 'x'), next, send('bob', ''), send('', 'y')], update('B', 'y')],
+    // on one page, a chooser may have switched to someone else
+    ['a password on its own after a failed one', [A], [send('alice', 'typo'), send('', 'y')], none],
+    ['typed on after a click on Show', [A], [send('alice', ''), send('', '12'), send('', '123456')], none],
+    ['typed on after a click on Show, new', [], [send('carol', ''), send('', '12'), send('', '123456')], add('carol', '123456')],
+    ['words typed on after a click on Show', [A], [send('alice', ''), send('', 'long'), send('', 'longer')], update('A', 'longer')],
+    ['a new password typed twice after a failed one', [A], [send('alice', 'typo'), change('', 'x', 'x')], none],
+    ['the same password on its own again', [A], [send('alice', ''), send('', 'x'), send('', 'x')], update('A', 'x')],
+    ['the same PIN again', [], [send('carol', '9876'), send('carol', '9876')], add('carol', '9876')],
+    // change-password forms
+    ['old and new', [A, B], [change('', 'pw-a', 'x')], update('A', 'x')],
+    ['new one is used elsewhere', [A, B], [change('', 'pw-a', 'pw-b')], update('A', 'pw-b')],
+    ['old one of two', [A, { ...B, password: 'pw-a' }], [change('', 'pw-a', 'x')], update('A,B', 'x')],
+    ['old one of two, named', [A, { ...B, password: 'pw-a' }], [change('bob', 'pw-a', 'x')], update('B', 'x')],
+    ["old one is another's", [A, B], [change('bob', 'pw-a', 'x')], none],
+    ['old one is not saved', [A], [change('', 'outdated', 'x')], none],
+    ['typed twice is not old and new', [A], [change('carol', 'x', 'x')], add('carol', 'x')],
+    ['typed twice, no username', [A], [change('', 'x', 'x')], none],
+    ['old one of two, after a failed sign-in', [A, { ...B, password: 'pw-a' }], [send('alice', 'typo'), change('', 'pw-a', 'x')], update('A,B', 'x')],
+    // Show and Hide
+    ['only shown', [A], [send('alice', 'half'), shown], none],
+    ['shown, then sent', [A], [send('alice', 'x'), shown, send('alice', 'x')], update('A', 'x')],
+    ['shown, finished and sent', [A], [send('alice', 'ha'), shown, send('alice', 'half')], update('A', 'half')],
+    ['sent, then shown while the page loads', [A], [send('alice', 'x'), send('alice', 'x'), shown], update('A', 'x')],
+    ['shown, hidden, then sent', [A], [send('alice', 'x'), shown, send('alice', 'x'), shown, send('alice', 'x')], update('A', 'x')],
+    ['shown, then someone else signs in', [A, B], [send('alice', 'x'), shown, next, send('', 'y')], none],
+    ['shown and hidden', [A], [send('alice', 'x'), shown, send('alice', 'x'), shown], none],
+    ['two steps, shown, then sent', [A], [send('alice', ''), next, send('', 'x'), shown, send('', 'x')], update('A', 'x')],
+    ['two steps, shown, the page moves on its own, then sent', [A], [send('alice', ''), next, send('', 'x'), shown, next, send('', 'x')], update('A', 'x')],
+    // unfinished and unclear
+    ['taken back', [A], [change('', 'pw-a', 'draft'), unfinished], none],
+    ['taken back, then done', [A], [change('', 'pw-a', 'draft'), unfinished, change('', 'pw-a', 'x')], update('A', 'x')],
+    ['taken back, username still there', [A], [send('alice', 'typo'), send('alice', '', { unfinished: true })], none],
+    ['unfinished after a username', [A], [send('alice', ''), unfinished, send('', 'x')], update('A', 'x')],
+    ['unclear', [A], [send('alice', 'x'), unclear], none],
+    ['unclear, then a password on its own', [A], [send('alice', 'x'), unclear, send('', 'y')], none],
+    ['unclear, then with a username', [A], [unclear, send('alice', 'y')], update('A', 'y')],
+    // one-time codes
+    ['code in a text field', [A], [send('alice', 'x'), send('123456', '', { guess: true })], update('A', 'x')],
+    ['code beside the username', [A], [send('alice', 'x'), send('alice', '')], update('A', 'x')],
+    ['masked code', [A], [send('alice', 'x'), send('', '123456')], none],
+    ['masked code beside the username', [A], [send('alice', 'x'), send('alice', '123456')], none],
+    ['masked code after the saved password', [A], [send('alice', 'pw-a'), send('', '123456')], none],
+    ['masked code after an offer', [], [send('carol', 'x'), next, send('carol', '123456')], none],
+    ['masked code, a PIN is saved', [{ ...A, password: '1234' }], [send('alice', 'x'), send('alice', '123456')], none],
+    ['masked code, half typed at a click on Show', [A], [send('alice', 'x'), next, send('alice', '12'), send('alice', '123456')], none],
+    ['masked code on the next page, a PIN is saved', [{ ...A, password: '1234' }], [send('alice', 'x'), next, send('alice', '654321')], none],
+    ['masked code after a new PIN', [], [send('carol', '9876'), next, send('carol', '654321')], none],
+    ['masked code at an address the login is not for', [{ ...A, m: [3], uris: ['https://two.example/login'] }], [send('alice', 'pw-a'), next, send('alice', '123456', { on: '/verify' })], none],
+    ['masked code on another address of the site', [{ ...A, m: [1] }], [send('alice', 'pw-a'), next, send('alice', '123456', { on: 'verify.' })], none],
+    ['masked code on another address, after a filled password', [{ ...A, m: [1] }], [send('alice', 'pw-a', { unsure: true }), next, send('alice', '123456', { on: 'verify.' })], none],
+    ['masked code on another address, after Never', [], [send('alice', 'x', { on: 'never' }), next, send('alice', '123456', { on: 'verify.' })], none],
+    ['a long recovery code', [A], [send('alice', 'pw-a'), next, send('alice', '123456789012')], none],
+    ['a PIN typed on after a click on Show', [{ ...A, password: '1234' }], [send('alice', '98'), send('alice', '9876')], update('A', '9876')],
+    ['a PIN for a PIN', [{ ...A, password: '1234' }], [send('alice', '9876')], update('A', '9876')],
+    ['a changed PIN', [{ ...A, password: '2468' }], [change('', '2468', '1357')], update('A', '1357')],
+    ['a new PIN', [], [send('carol', '9876')], add('carol', '9876')],
+  ];
+  await localStore.set({ accounts: [{ id: 'm', label: 'M' }], neverSave: ['never.two.example'] });
+  const tab = { tab: { id: 13 }, frameId: 0, url: 'https://two.example/login' };
+  const moved = () => tabUpdates[0](13, { status: 'complete' }, { id: 13, url: 'https://two.example/next', status: 'complete' });
+  const offers = () => [...sessionStore.data].filter(([k]) => k.startsWith('save:')).map(([, r]) => r);
+  const fresh = async (saved) => {
+    await sessionStore.clear();
+    await sessionStore.set({ 'm:key': testSessionKey, 'm:list': JSON.stringify(saved.map((i) => ({ name: 'M', uris: ['https://two.example'], ...i }))) });
+  };
+  for (const [name, saved, steps, expected] of rows) {
+    await fresh(saved);
+    for (const step of steps) {
+      if (step === next) await moved();
+      else if (step === wait) await sessionStore.set({ 'pending:13': { ...sessionStore.data.get('pending:13'), at: Date.now() - 61e3 } });
+      else await sendRuntime({ bwliteSubmit: step }, { ...tab, url: ['verify.', 'never'].includes(step.on) ? `https://${step.on.replace('.', '')}.two.example/` : `https://two.example${step.on || '/login'}` });
+    }
+    await moved();
+    const all = offers().map((o) => `${o.kind} ${o.kind === 'add' ? o.username : o.choices.map((c) => c.id)} ${o.password}`);
+    assert.deepEqual(all, expected ? [expected] : [], `save offers: ${name}`);
+  }
+  // a window reviewing the first try closes with the second, also when only the username was wrong
+  for (const second of [send('alice', 'right'), send('alicia', 'typo')]) {
+    await fresh([A]);
+    await sendRuntime({ bwliteSubmit: send('alice', 'typo') }, tab);
+    await moved();
+    const [k] = [...sessionStore.data.keys()].filter((x) => x.startsWith('save:'));
+    await sessionStore.set({ [k]: { ...sessionStore.data.get(k), opened: true } });
+    await sendRuntime({ bwliteSubmit: second }, tab);
+    assert.deepEqual(offers(), []);
+  }
+  // the same new password for another of someone's logins
+  await fresh([A, { ...A, id: 'A2', password: 'pw-2' }]);
+  await sendRuntime({ bwliteSubmit: change('alice', 'pw-a', 'x') }, tab);
+  await moved();
+  const [k1] = [...sessionStore.data.keys()].filter((x) => x.startsWith('save:'));
+  await sessionStore.set({ [k1]: { ...sessionStore.data.get(k1), opened: true } });
+  await sendRuntime({ bwliteSubmit: change('alice', 'pw-2', 'x') }, tab);
+  await moved();
+  assert.deepEqual(offers().map((o) => o.id), ['A2']);
+  // and one that leaves less to choose from
+  await fresh([A, { ...A, id: 'A2', password: 'pw-2' }]);
+  await sendRuntime({ bwliteSubmit: send('alice', 'x') }, tab);
+  await moved();
+  const [k2] = [...sessionStore.data.keys()].filter((x) => x.startsWith('save:'));
+  await sessionStore.set({ [k2]: { ...sessionStore.data.get(k2), opened: true } });
+  await sendRuntime({ bwliteSubmit: change('alice', 'pw-a', 'x') }, tab);
+  await moved();
+  assert.deepEqual(offers().map((o) => o.choices.map((c) => c.id)), [['A']], 'a review window with more to choose from');
+  // a redirect page's bar goes away after the next username was already sent
+  await fresh([A]);
+  await sendRuntime({ bwliteSubmit: send('typo', 'x') }, tab);
+  await moved();
+  const gone = sessionStore.data.get('bar:13');
+  await new Promise((r) => setTimeout(r, 5));
+  await sendRuntime({ bwliteSubmit: send('alice', '') }, tab);
+  await sendRuntime({ bwliteSaveDrop: gone, left: true }, tab);
+  assert.equal(sessionStore.data.get('pending:13').username, 'alice', 'a newer sign-in is not replaced by the old offer');
+  await moved();
+  assert.deepEqual(offers(), []);
+  // a page of another site on the way: both have loaded by the time the submission is stored
+  await fresh([A]);
+  {
+    const get = chrome.tabs.get, home = { id: 13, url: 'https://two.example/home', status: 'complete' };
+    chrome.tabs.get = async () => home;
+    const sending = sendRuntime({ bwliteSubmit: { ...send('alice', 'relayed'), href: 'https://two.example/login' } }, { ...tab, url: 'https://two.example/login' });
+    await Promise.all([sending, tabUpdates[0](13, { status: 'complete' }, { id: 13, url: 'https://relay.example/', status: 'complete' }), tabUpdates[0](13, { status: 'complete' }, home)]);
+    await moved();
+    chrome.tabs.get = get;
+    assert.deepEqual(offers().map((o) => o.password), ['relayed']);
+    // or it is there when the submission is stored, and the way home has begun when the offer's turn comes
+    await fresh([A]);
+    let asked = 0;
+    chrome.tabs.get = async () => ({ id: 13, url: 'https://relay.example/', status: asked++ ? 'loading' : 'complete' });
+    await sendRuntime({ bwliteSubmit: { ...send('alice', 'relayed'), href: 'https://two.example/login' } }, { ...tab, url: 'https://two.example/login' });
+    await new Promise((r) => setTimeout(r, 20));
+    chrome.tabs.get = get;
+    await moved();
+    assert.deepEqual(offers().map((o) => o.password), ['relayed']);
+  }
+  // the page left with its bar: a redirect keeps the offer for the next page, a closed tab must not leave its password behind
+  for (const open of [true, false]) {
+    await fresh([A]);
+    await sendRuntime({ bwliteSubmit: send('alice', 'left-over') }, tab);
+    await moved();
+    const get = chrome.tabs.get;
+    if (!open) chrome.tabs.get = async () => { throw new Error('No tab with id'); };
+    await sendRuntime({ bwliteSaveDrop: sessionStore.data.get('bar:13'), left: true }, tab);
+    chrome.tabs.get = get;
+    assert.equal(JSON.stringify([...sessionStore.data.values()]).includes('left-over'), open);
+  }
+}
 console.log('background cache, write, RP, and save-scope checks ok');
 
 // Source-loaded popup harness. It evaluates the production popup code in a
@@ -416,6 +774,7 @@ function popupElement(tag) {
         else if (child) this.children.push(child);
       }
     }
+    querySelectorAll() { return []; }
     replaceChildren(...children) { this.children = []; this.textContent = ''; this.append(...children); }
     addEventListener(type, fn) { this.listeners[type] = fn; if (type === 'click') this.onclick = fn; }
     remove() { this.removed = true; }
@@ -671,6 +1030,8 @@ console.log('popup storage, passkey, account, save-window, and move checks ok');
   assert.equal(await ctx.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(), true, 'sites see a platform authenticator');
   assert.equal(JSON.stringify(await ctx.PublicKeyCredential.getClientCapabilities()), '{"conditionalGet":true,"userVerifyingPlatformAuthenticator":true}',
     'client capabilities keep the native fields and add the platform authenticator');
+  const unreadable = { get challenge() { throw new Error('no'); } };
+  assert.equal(await ctx.navigator.credentials.get({ publicKey: unreadable }), null, 'options we cannot read are left to the browser');
   console.log('page credential checks ok');
 }
 const inpageSource = await readFile('./inpage.js', 'utf8');
@@ -678,7 +1039,7 @@ const inpageSource = await readFile('./inpage.js', 'utf8');
   // throw in capture(): loginFields gave user = false and `false?.value.trim()` failed
   const on = {}, sent = [];
   class El { closest() { return null; } }
-  class HTMLInput extends El { getBoundingClientRect() { return { width: 100, right: 100, bottom: 10 }; } }
+  class HTMLInput extends El { getAttribute() { return null; } getBoundingClientRect() { return { width: 100, right: 100, bottom: 10 }; } }
   const input = (name) => Object.assign(new HTMLInput(), { name, id: '', autocomplete: '', type: 'text', value: 'x' });
   const button = Object.assign(new El(), { closest: (s) => (s.includes('button') ? button : null) });
   for (const inputs of [[], [input('q'), input('code')]]) {
@@ -694,9 +1055,81 @@ const inpageSource = await readFile('./inpage.js', 'utf8');
   }
   assert.ok(!sent.some((m) => m.bwliteSubmit), 'no login to offer when there is no username or password');
 }
+{ // the save bar goes when its offer expires
+  const timers = [], shown = [], dropped = [];
+  const node = () => ({ style: {}, append() {}, addEventListener() {}, attachShadow: node, remove() { shown.splice(shown.indexOf(this), 1); } });
+  let message;
+  const ctx = { HTMLInputElement: class {}, addEventListener() {}, setTimeout: (f, ms) => timers.push([f, ms]),
+    document: { activeElement: null, createElement: node, documentElement: { append: (n) => shown.push(n) }, addEventListener() {} },
+    chrome: { runtime: { sendMessage: async (m) => { dropped.push(m); }, onMessage: { addListener: (f) => (message = f) } } } };
+  ctx.window = ctx.top = ctx.globalThis = ctx;
+  vm.runInNewContext(inpageSource.replaceAll('window !== top', 'false'), ctx);
+  message({ bwliteBar: '0'.repeat(36) });
+  message({ bwliteBar: '1'.repeat(36) });
+  assert.equal(shown.length, 1);
+  assert.deepEqual(timers.map(([, ms]) => ms), [60e3, 60e3]);
+  timers[0][0]();
+  assert.equal(shown.length, 1, 'an older timer leaves a newer bar alone');
+  timers[1][0]();
+  assert.equal(shown.length, 0);
+  assert.deepEqual(dropped.map((m) => m.bwliteSaveDrop), ['1'.repeat(36)], 'and its password is forgotten');
+}
 assert.equal(inpageSource.includes('popup.html#save='), false, 'the page bar cannot frame the extension popup');
 assert.equal(inpageSource.includes('attachShadow({ mode: \'closed\' })'), true, 'the save token stays in a closed extension bar');
 assert.match(inpageSource, /addEventListener\('click', async \(e\) => \{[^}]*elementFromPoint/, 'a menu click fills only when it hit the visible menu');
+
+// store.mjs against fake store APIs
+{
+  const dir = await mkdtemp(join(tmpdir(), 'bwlite-')), zip = join(dir, 'x.zip'), source = join(dir, 's.zip'), realFetch = globalThis.fetch;
+  await writeFile(zip, 'ZIP'); await writeFile(source, 'SRC');
+  let calls, answers;
+  globalThis.fetch = async (url, o = {}) => {
+    calls.push({ url: String(url), method: o.method || 'GET', ...o });
+    const a = answers.shift();
+    return new Response(typeof a === 'number' ? 'nope' : JSON.stringify(a), { status: typeof a === 'number' ? a : 200 });
+  };
+  const start = (...a) => { calls = []; answers = a; };
+  const paths = () => calls.map((c) => `${c.method} ${c.url}`);
+  const amoEnv = { AMO_JWT_ISSUER: 'user:1', AMO_JWT_SECRET: 's3cret' }, meta = { version: { approval_notes: 'n' } };
+  const AMO = 'https://addons.mozilla.org/api/v5/addons/', ID = `${AMO}addon/bw-lite%40bensarmiento.com/`;
+  const ff = () => submitFirefox(zip, source, meta, amoEnv, 0);
+  start({ uuid: 'u1' }, { processed: false }, { processed: true, valid: true }, { version: { id: 7, edit_url: 'https://edit' } }, {});
+  assert.match(await ff(), /https:\/\/edit/);
+  assert.deepEqual(paths(), [`POST ${AMO}upload/`, `GET ${AMO}upload/u1/`, `GET ${AMO}upload/u1/`, `PUT ${ID}`, `PATCH ${ID}versions/7/`]);
+  assert.equal(calls[0].body.get('channel'), 'listed');
+  assert.equal(calls[0].body.get('upload').name, 'x.zip');
+  assert.equal(await calls[0].body.get('upload').text(), 'ZIP');
+  assert.deepEqual(JSON.parse(calls[3].body), { version: { approval_notes: 'n', upload: 'u1' } });
+  assert.equal(await calls[4].body.get('source').text(), 'SRC');
+  const [head, claims, signature] = calls[0].headers.Authorization.replace(/^JWT /, '').split('.');
+  assert.equal(signature, nodeCrypto.createHmac('sha256', 's3cret').update(`${head}.${claims}`).digest('base64url'));
+  const claim = JSON.parse(Buffer.from(claims, 'base64url'));
+  assert.ok(claim.iss === 'user:1' && claim.exp - claim.iat <= 300 && claim.jti);
+  start({ uuid: 'u1' }, { processed: true, valid: false, validation: { errors: 1 } });
+  await assert.rejects(ff(), /Validation failed/);
+  assert.equal(calls.length, 2, 'an invalid upload is never submitted');
+  start({ uuid: 'u1' }, { processed: true, valid: true }, 500);
+  await assert.rejects(ff(), /Submission failed \(500\)/);
+  assert.equal(calls.length, 3, 'a failed submission is not retried');
+
+  const cwsEnv = { CLIENT_ID: 'c', CLIENT_SECRET: 's', REFRESH_TOKEN: 'r', EXTENSION_ID: 'ext', PUBLISHER_ID: 'pub' };
+  const CWS = 'https://chromewebstore.googleapis.com', cr = () => submitChrome(zip, cwsEnv, 0);
+  start({ access_token: 't' }, { uploadState: 'IN_PROGRESS' }, { lastAsyncUploadState: 'IN_PROGRESS' }, { lastAsyncUploadState: 'SUCCEEDED' }, { state: 'PENDING_REVIEW' });
+  assert.match(await cr(), /PENDING_REVIEW/);
+  const status = `GET ${CWS}/v2/publishers/pub/items/ext:fetchStatus`;
+  assert.deepEqual(paths(), ['POST https://oauth2.googleapis.com/token', `POST ${CWS}/upload/v2/publishers/pub/items/ext:upload`, status, status, `POST ${CWS}/v2/publishers/pub/items/ext:publish`]);
+  assert.equal(String(calls[0].body), 'grant_type=refresh_token&client_id=c&client_secret=s&refresh_token=r');
+  assert.equal(String(calls[1].body), 'ZIP');
+  assert.equal(calls[4].headers.Authorization, 'Bearer t');
+  start({ access_token: 't' }, { uploadState: 'FAILED' });
+  await assert.rejects(cr(), /FAILED/);
+  assert.equal(calls.length, 2, 'a failed upload is never published');
+  start({ access_token: 't' }, { uploadState: 'SUCCEEDED' }, { state: 'REJECTED' });
+  await assert.rejects(cr(), /REJECTED/);
+  globalThis.fetch = realFetch;
+  await rm(dir, { recursive: true });
+  console.log('store submission checks ok');
+}
 
 if (!process.argv.includes('--integration')) process.exit(0);
 
@@ -753,6 +1186,8 @@ assert.equal(c.fields.length, 1, 'custom field kept');
 assert.equal(new TextDecoder().decode(await bw.decrypt(c.passwordHistory[0].password, r.userKey)), 'pw1');
 assert.equal(new TextDecoder().decode(await bw.decrypt(c.login.uris[1].uriChecksum, r.userKey)),
   bw.b64(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('https://login.example.org'))));
+await assert.rejects(bw.saveCipher(s, r.userKey, { ...vault[0], raw: { ...c, revisionDate: '2020-01-01T00:00:00.000000Z' } }, { ...vault[0], password: 'clobber' }), /out of date/i,
+  'the server refuses an edit of an old revision, in the words popup.js looks for');
 console.log('create + edit ok (custom field kept, password history, uri checksum)');
 
 // Passkey saved into the login survives the round trip through the server and still signs

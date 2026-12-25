@@ -36,18 +36,29 @@ const response = (m, id) => {
   }
   return out;
 };
+const waiting = new Set(); // requests without an answer
 const send = (m, id) => {
   const r = response(m, id);
-  if (r) postMessage(r, location.origin);
+  if (r) (waiting.delete(id), postMessage(r, location.origin));
 };
+const abort = (id) => {
+  waiting.delete(id);
+  try { chrome.runtime.sendMessage({ bwliteAbort: id }).catch(() => {}); } catch {}
+};
+// Reloaded or left: close the BW Lite window, or it would block the next page's request.
+addEventListener('pagehide', () => {
+  for (const id of [...waiting]) (abort(id), send({ bwliteRes: id, error: { name: 'NotAllowedError', message: 'Cancelled' } }, id));
+});
 
 addEventListener('message', (e) => {
   if (e.source !== window || !e.data) return;
-  const { bwliteReq: id, kind } = e.data;
+  const { bwliteReq: id, kind, bwliteAbort: aborted } = e.data;
+  if (idOf(aborted)) return abort(aborted);
   if (!idOf(id)) return;
   const o = options(kind, e.data.options);
   if (!o) return send({ bwliteRes: id, fallback: true }, id);
   const fallback = () => send({ bwliteRes: id, fallback: true }, id);
+  waiting.add(id);
   try {
     chrome.runtime.sendMessage({ bwliteReq: id, kind, options: o }).then((r) => r && send(r, id), fallback);
   } catch { fallback(); } // "Extension context invalidated": BW Lite was reloaded or updated under this page

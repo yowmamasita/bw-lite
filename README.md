@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yowmamasita/bw-lite/actions/workflows/ci.yml/badge.svg)](https://github.com/yowmamasita/bw-lite/actions/workflows/ci.yml)
 
-A tiny Chrome and Firefox extension for Bitwarden and Vaultwarden. Around 2,000 lines of plain JavaScript, no build step and no framework.
+A tiny Chrome and Firefox extension for Bitwarden and Vaultwarden. Around 2,600 lines of plain JavaScript with no dependencies, no build step and no framework.
 
 <p>
   <img src="screenshots/popup.png" width="300" alt="Popup with logins for github.com from two vaults">
@@ -11,7 +11,7 @@ A tiny Chrome and Firefox extension for Bitwarden and Vaultwarden. Around 2,000 
 
 It searches your logins, fills them, shows TOTP codes, saves passkeys and signs in with them, and offers to save or update a login after you sign in. Add as many accounts as you like on bitwarden.com, bitwarden.eu or your own Vaultwarden and they show up as one list with a colored tag for each vault.
 
-Click into a login field and the logins for that site show up right under it. Ctrl+Shift+L (Cmd+Shift+L on a Mac) fills the top one without opening the popup, and the login you used last stays on top. Logins inside iframes get filled too, but only when the frame's own address matches. Matching follows Bitwarden's match setting on each URL and its equivalent domains, so google.com and youtube.com count as one site. Logins set to re-prompt for the master password ask for it in the popup before they fill, copy or open, and stay out of the shortcut and the in-page menu.
+Click into a login field and the logins for that site show up right under it. Ctrl+Shift+L (Cmd+Shift+L on a Mac) fills the top one without opening the popup, and the login you used last stays on top. Logins inside iframes get filled too, but only when the frame's own address matches. Matching follows Bitwarden's match setting on each URL and its equivalent domains, so google.com and youtube.com count as one site. Logins set to re-prompt for the master password ask for it in the popup before they fill, copy, open or sign in with a passkey, and stay out of the shortcut and the in-page menu.
 
 Passkeys are stored the same way Bitwarden stores them, so the official apps can use the ones you make here and the other way round. If you'd rather use your phone or a security key, one button hands the request back to the browser.
 
@@ -40,6 +40,8 @@ Your master password never leaves the popup. The vault key and the decrypted lis
 
 Secure notes, cards and identities aren't supported and stay hidden. Two-step login works with authenticator apps and Bitwarden's emailed new device codes.
 
+Accounts on Bitwarden's new V2 encryption don't work yet: BW Lite says so when you log in. New accounts on bitwarden.com and on Vaultwarden 1.38 or later use it; accounts made before that keep working until they are upgraded.
+
 ## Development
 
 ```sh
@@ -50,8 +52,8 @@ node test.mjs --integration
 ./pack.sh
 ```
 
-`node test.mjs` runs the offline checks; the optional `--integration` checks use the disposable local Vaultwarden above. CI runs both on every push and pull request, then builds and lints the extension for Firefox.
+`node test.mjs` runs the offline checks; the optional `--integration` checks use the disposable local Vaultwarden above. After `./pack.sh`, `CHROME=/path/to/chrome FIREFOX=/path/to/firefox node test-browser.mjs` drives the built extension in real browsers (either or both) against a fake vault server and fake sites: logging in, filling, saving, passkeys, editing, syncing, locking. It needs `openssl`. CI runs all of it on every push and pull request, and checks the packages with `node test.mjs --package`. None of it installs anything from npm.
 
-`./pack.sh` builds `dist/bw-lite-<version>.zip` to load unpacked in Chrome, `dist/bw-lite-<version>-chrome.zip` for the Chrome Web Store and `dist/bw-lite-<version>-firefox.zip` for Firefox Add-ons (Firefox gets `background.scripts` instead of the service worker; `manifest.json` in the repo is the Chrome one). To release, bump `version` in `manifest.json`, commit, and push a matching annotated tag whose message is the release notes (`git tag -a v0.3.3 -m "notes" && git push origin v0.3.3`). The Release workflow runs the tests and publishes the zips and a source archive as a GitHub release. Not every release goes to the stores: for the ones that should, run the Stores workflow (Actions → Stores → Run workflow, or `gh workflow run store.yml -f tag=v0.4.2`); it submits the Firefox zip with the source archive and the release notes to Firefox Add-ons and the Chrome zip to the Chrome Web Store, using the repository secrets `AMO_JWT_ISSUER`, `AMO_JWT_SECRET` ([API key page](https://addons.mozilla.org/developers/addon/api/key/)) and `CWS_CLIENT_ID`, `CWS_CLIENT_SECRET`, `CWS_REFRESH_TOKEN` ([how to get them](https://github.com/fregante/chrome-webstore-upload-keys)).
+`./pack.sh` builds `dist/bw-lite-<version>.zip` to load unpacked in Chrome, `dist/bw-lite-<version>-chrome.zip` for the Chrome Web Store and `dist/bw-lite-<version>-firefox.zip` for Firefox Add-ons (Firefox gets `background.scripts` instead of the service worker; `manifest.json` in the repo is the Chrome one). To release, bump `version` in `manifest.json`, commit, and push a matching annotated tag whose message is the release notes (`git tag -a v0.3.3 -m "notes" && git push origin v0.3.3`). The Release workflow runs the tests and publishes the zips and a source archive as a GitHub release. Not every release goes to the stores: for the ones that should, run the Stores workflow (Actions → Stores → Run workflow, or `gh workflow run store.yml -f tag=v0.4.2`); it runs `store.mjs`, which submits the Firefox zip with the source archive and the release notes to Firefox Add-ons and the Chrome zip to the Chrome Web Store, using the repository secrets `AMO_JWT_ISSUER`, `AMO_JWT_SECRET` ([API key page](https://addons.mozilla.org/developers/addon/api/key/)) and `CWS_CLIENT_ID`, `CWS_CLIENT_SECRET`, `CWS_REFRESH_TOKEN` ([how to get them](https://github.com/fregante/chrome-webstore-upload-keys)).
 
- Not affiliated with Bitwarden, Inc. MIT licensed. `vendor/argon2.umd.min.js` is [hash-wasm](https://github.com/Daninet/hash-wasm), also MIT. `vendor/public_suffix_list.dat` and the generated `vendor/public_suffix_list.js` are the [Public Suffix List](https://publicsuffix.org/list/) from 2026-10-20, licensed under the [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/); keep both files together when updating the list, and regenerate the .js with `vendor/psl.sh <list date>`. `vendor/argon2.umd.min.js` is `dist/argon2.umd.min.js` from hash-wasm 4.12.0, unmodified.
+Not affiliated with Bitwarden, Inc. MIT licensed. The extension contains no third-party code: Argon2id is in `argon2.js`, checked against Node's own Argon2 in `test.mjs`, and the rest of the cryptography is the browser's WebCrypto. The one thing it includes from elsewhere is data. `vendor/public_suffix_list.dat` and the generated `vendor/public_suffix_list.js` are the [Public Suffix List](https://publicsuffix.org/list/) from 2026-10-20, licensed under the [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/); keep both files together when updating the list, and regenerate the .js with `vendor/psl.sh <list date>`.

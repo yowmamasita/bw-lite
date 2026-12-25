@@ -12,11 +12,11 @@ manifest() { # manifest <js mutating m> <out file>
   node -e 'const fs = require("fs"), m = JSON.parse(fs.readFileSync("manifest.json", "utf8")); eval(process.argv[1]); fs.writeFileSync(process.argv[2], JSON.stringify(m, null, 2) + "\n")' "$1" "$2"
 }
 rm -rf dist && mkdir -p dist/bw-lite
-cp -R manifest.json popup.html popup.css popup.js theme.js bw.js background.js bridge.js page.js inpage.js autofill.js coord.js icons vendor LICENSE dist/bw-lite/
+cp -R manifest.json popup.html popup.css popup.js theme.js bw.js argon2.js background.js bridge.js page.js inpage.js autofill.js coord.js icons vendor LICENSE dist/bw-lite/
 rm dist/bw-lite/vendor/psl.sh dist/bw-lite/vendor/public_suffix_list.dat # psl.sh builds public_suffix_list.js from the .dat; only the .js is loaded
 (cd dist && zip -qrX "bw-lite-$v.zip" bw-lite)
 cp -R dist/bw-lite dist/chrome && manifest 'delete m.key' dist/chrome/manifest.json
 (cd dist/chrome && zip -qrX "../bw-lite-$v-chrome.zip" .) && rm -rf dist/chrome
 cp -R dist/bw-lite dist/firefox && manifest 'delete m.key; m.background.scripts = [m.background.service_worker]; delete m.background.service_worker' dist/firefox/manifest.json
-(cd dist/firefox && zip -qrX "../bw-lite-$v-firefox.zip" .) # dist/firefox stays for web-ext lint
+(cd dist/firefox && zip -qrX "../bw-lite-$v-firefox.zip" .) # dist/firefox stays for test.mjs --package and for loading it as a temporary add-on
 ls -l dist
