@@ -166,11 +166,9 @@ if (!globalThis.bwliteFill) {
     [last, lastAt] = [text, Date.now()];
     if (!again) chrome.runtime.sendMessage({ bwliteSubmit: { ...m, href: location.href } }).catch(() => {});
   };
-  let tentative = false; // the last one was a click on Show or the like, not a submission
   function capture(button) {
     const { fields, user, guess } = loginFields(true, true), pws = fields.filter((i) => i.value);
     for (const i of pws) typed.add(i.value);
-    tentative = button?.type === 'button';
     // a button on a form that isn't filled in, or whose repeated password differs (Cancel, Show): takes back what an earlier click sent
     const unfinished = pws.length < fields.length || (pws.length > 2 && pws.at(-1).value !== pws.at(-2).value);
     const doubt = pws.some(unclear);
@@ -192,15 +190,6 @@ if (!globalThis.bwliteFill) {
     const button = e.isTrusted && e.target.closest?.('button, input[type=submit], [role=button]');
     if (button) capture(button);
   }, true);
-
-  // Leaving by a link ("Forgot password?") submits nothing: takes back what a click on Show sent. After the page's own
-  // handlers, which may only open a help box.
-  addEventListener('click', (e) => {
-    const a = e.isTrusted && !e.defaultPrevented && e.target.closest?.('a[href]');
-    if (!a || !tentative || a.hasAttribute('download') || (a.target && a.target !== '_self') || e.ctrlKey || e.metaKey || e.shiftKey || a.closest('button, [role=button]')
-      || !/^https?:$/.test(a.protocol) || a.href.split('#')[0] === location.href.split('#')[0]) return;
-    if (loginFields(true, true).fields.some((i) => i.value)) send({ username: '', password: '', unfinished: true });
-  });
 
   // --- the save bar, top frame only
   let bar, barKey;

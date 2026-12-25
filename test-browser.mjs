@@ -13,9 +13,9 @@ import { join, resolve } from 'node:path';
 import * as bw from './bw.js';
 
 if (!process.env.CHROME && !process.env.FIREFOX) throw new Error('set CHROME and/or FIREFOX to a browser binary');
-if (!process.env.PART) { // each browser and each half of the tests in its own process, at the same time
-  // (Firefox needs halves anyway: it drops the connection for good after 4096 commands.)
-  const runs = ['CHROME', 'FIREFOX'].filter((k) => process.env[k]).flatMap((k) => ['app', 'pages'].map((PART) => ({ CHROME: '', FIREFOX: '', [k]: process.env[k], PART })));
+if (!process.env.PART) { // each browser and each third of the tests in its own process, at the same time
+  // (Firefox needs parts anyway: it drops the connection for good after 4096 commands.)
+  const runs = ['CHROME', 'FIREFOX'].filter((k) => process.env[k]).flatMap((k) => ['app', 'pages', 'offers'].map((PART) => ({ CHROME: '', FIREFOX: '', [k]: process.env[k], PART })));
   const children = [], stop = () => { for (const c of children) c.kill(); process.exit(1); };
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, stop);
   const codes = await Promise.all(runs.map((env) => new Promise((done) => {
@@ -182,13 +182,13 @@ const PAGES = {
   '/newpw': `<form method=post action=/welcome><input id=pw type=password autocomplete=new-password><input id=again type=password autocomplete=new-password><button id=go>Save</button></form>`,
   '/chosenshow': `<form method=post action=/welcome><input name=username value=m1 readonly><input id=pw type=password name=password><button type=button id=show onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;pw.replaceWith(n)">Show</button><button id=go>Sign in</button></form>`,
   '/showold': `<form method=post action=/welcome><input id=user name=username><input id=old type=password name=current><button type=button id=show onclick="const n=old.cloneNode();n.type='text';n.value=old.value;old.replaceWith(n)">Show</button><input id=pw type=password name=password><button id=go>Change</button></form>`,
-  '/forgot': `<form method=post action=/welcome><input id=user name=username><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><a id=forgot href=/plain>Forgot password?</a><button id=go>Sign in</button></form>`,
   '/labelpw': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.value='';pw.type='text';this.id='verify'">Next</button>`,
   '/step2dialog': `<form method=post action=/welcome><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><a id=help href=/plain onclick="event.preventDefault()">Need help?</a><button id=go>Sign in</button></form>`,
   '/mfaemail': `<form method=post action=/welcome><input id=mail type=email name="mfa[user_email]"><input id=pw type=password name="mfa[password]"><button id=go>Sign in</button></form>`,
   '/verifyemail': `<form method=post action=/welcome><input id=verification-email type=email name="user[email]"><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
   '/maskedretry': `<form id=f><input id=user name=username><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><button id=go>Sign in</button></form><script>f.onsubmit=(e)=>{e.preventDefault();if(window.n)history.pushState(0,'','/home');else{window.n=1;pw.value=''}}</script>`,
   '/workspaces': `<form id=f><input id=user name=username><input id=pw type=password name=password><button id=go>Sign in</button></form><a id=space href=/plain hidden>Acme</a><script>f.onsubmit=(e)=>{e.preventDefault();space.hidden=false}</script>`,
+  '/workspacesapp': `<input id=user name=username><input id=pw type=password name=password><button type=button id=go onclick="space.hidden=false">Sign in</button><a id=space href=/plain hidden>Acme</a>`,
   '/shownrename': `<input id=user name=username><input id=secret name=password type=password><button id=show onclick="secret.type='text'">Show</button><button id=go onclick="secret.name='code';secret.value='';this.id='verify'">Next</button>`,
   '/saveout': `<form method=post action=/welcome><input id=old type=password name=current_password><input id=pw type=password name=new_password minlength=8 required><button id=go>Save</button><button type=button id=out onclick="this.form.submit()">Save and sign out</button></form>`,
   '/step2help': `<form method=post action=/welcome><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><a id=help href=/plain target=_blank>Need help?</a><button id=go>Sign in</button></form>`,
@@ -385,7 +385,7 @@ async function firefox(bin, profile) {
     return attach((await until('the extension tab', async () => (await tree()).find((c) => !before.has(c.context) && c.url === u))).context);
   };
   return {
-    name: 'Firefox', inChrome,
+    name: 'Firefox', inChrome, commands: () => n,
 base: `moz-extension://${uuid}/`,
     async open(u) {
       if (u.startsWith('moz-extension:')) return openExtension(u);
@@ -448,7 +448,7 @@ const toolbarPopup = async (page) => {
 const noteCopies = (page) => page.eval(() => { window.copied = []; navigator.clipboard.writeText = async (t) => { window.copied.push(t); }; });
 
 const tests = [];
-let part = 'app'; // or 'pages': what pages do and get, from their forms to the save offers
+let part = 'app'; // or 'pages' and 'offers': what pages do and get, from their forms to the save offers
 const test = (name, fn, only) => tests.push({ name, fn, only, part });
 
 // --- tests: they run in order and share the browser and the two vaults ----------------
@@ -1153,6 +1153,7 @@ test('what a login fills, form by form', async () => {
   await p.close(); await s.close();
   assert.deepEqual(wrong, []);
 });
+part = 'offers';
 
 test('a page that submits as soon as it is filled gets no offer', async () => {
   const p = await visit(url('multi', '/autosubmit'));
@@ -1338,8 +1339,8 @@ test('a password corrected with Show after the page emptied the field is offered
   await p.close();
 });
 
-test('a workspace picked by a link after signing in keeps the offer', async () => {
-  const p = await visit(url('step', '/workspaces'));
+for (const page of ['/workspaces', '/workspacesapp']) test(`a workspace picked by a link after signing in keeps the offer: ${page}`, async () => {
+  const p = await visit(url('step', page));
   await p.click('#user'); await p.type('worker');
   await p.click('#pw'); await p.type('pw-worker');
   await p.press('Escape');
@@ -1399,20 +1400,6 @@ test('Cancel on a filled-in password change offers nothing, Save does', async ()
     await p.close();
   }
   await s.close();
-});
-
-test('leaving by "Forgot password?" after Show offers nothing', async () => {
-  const s = await popupTab(), p = await visit(url('step', '/forgot'));
-  await p.click('#user'); await p.type('forgetful');
-  await p.click('#pw'); await p.type('pw-half');
-  await p.press('Escape');
-  await p.click('#show');
-  await p.click('#forgot');
-  await waitAt(p, '/plain');
-  await sleep(300);
-  assert.equal(await has(p, 'bwlite-save'), false);
-  assert.ok(!JSON.stringify(await storage(s, 'session')).includes('pw-half'));
-  await p.close(); await s.close();
 });
 
 test('a login outside a form beside a newsletter form', async () => {
@@ -2723,6 +2710,8 @@ for (const { name, fn, only, part: of } of tests) {
 }
 await b.quit();
 console.log(`${b.name}, ${process.env.PART}: ${failed ? `${failed} failed` : 'all passed'} in ${((Date.now() - began) / 1000).toFixed(1)} s`);
-if (coverage) await writeFile(process.env.COVERAGE, JSON.stringify(coverage));
+if (b.commands?.() > 3000) console.log(`${b.name}, ${process.env.PART}: ${b.commands()} of the 4096 commands Firefox takes; split the tests further`);
+if (process.env.DEBUG) console.log('commands', b.commands?.());
+if (coverage) await writeFile(`${process.env.COVERAGE}.${process.env.PART}`, JSON.stringify(coverage));
 await rm(dir, { recursive: true, force: true, maxRetries: 5 });
 process.exit(failed ? 1 : 0);
