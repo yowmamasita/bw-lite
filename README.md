@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yowmamasita/bw-lite/actions/workflows/ci.yml/badge.svg)](https://github.com/yowmamasita/bw-lite/actions/workflows/ci.yml)
 
-A tiny Chrome and Firefox extension for Bitwarden and Vaultwarden. Around 2,400 lines of plain JavaScript with no dependencies, no build step and no framework.
+A tiny Chrome and Firefox extension for Bitwarden and Vaultwarden. Around 2,600 lines of plain JavaScript with no dependencies, no build step and no framework.
 
 <p>
   <img src="screenshots/popup.png" width="300" alt="Popup with logins for github.com from two vaults">
