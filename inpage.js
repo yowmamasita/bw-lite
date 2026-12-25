@@ -3,8 +3,11 @@
 // before the extension was loaded, hence the guard.
 if (!globalThis.bwliteFill) {
   // off-screen, invisible or untabbable fields are honeypots, not the username. Not opacity: sites animate it.
-  const visible = (i) => {
-    if (i.disabled || i.readOnly || i.tabIndex === -1) return false;
+  // reading: a name that can't be changed still says whose password this is; so does a hidden one marked as the username.
+  const visible = (i, reading) => {
+    const fixed = i.disabled || i.readOnly;
+    if (reading && i.value && i.getAttribute('autocomplete') === 'username') return true;
+    if (fixed ? !reading || i.type === 'password' : i.tabIndex === -1) return false;
     const r = i.getBoundingClientRect();
     return r.width > 0 && r.right + scrollX > 0 && r.bottom + scrollY > 0 && getComputedStyle(i).visibility !== 'hidden'; // page, not viewport: scrolled-off fields are real
   };
@@ -25,22 +28,29 @@ if (!globalThis.bwliteFill) {
   // Other digits in an unmasked field that already sent a password: a second PIN or the next step's code, nobody can tell.
   // (Longer ones are the same PIN, sent early by the click on "show password".)
   const unclear = (i) => i.type === 'text' && submitted.has(i) && !i.value.startsWith(submitted.get(i)) && /^\d{4,10}$/.test(i.value);
-  const loginFields = (loose) => {
+  let sent = ''; // the last password sent from this page
+  const loginFields = (loose, reading) => {
     const root = document.activeElement?.closest('form') || document;
-    const all = [...root.querySelectorAll('input')].filter(visible);
+    const all = [...root.querySelectorAll('input')].filter((i) => visible(i, reading));
     for (const i of all) if (i.type === 'password') passwords.set(i, identity(i));
-    const pw = all.find(isPassword);
-    const texts = (pw ? all.slice(0, all.indexOf(pw)) : all).filter((i) => ['text', 'email', 'tel'].includes(i.type) && !isPassword(i)
+    const isName = (i) => i.type === 'email' || /user|mail|login/i.test(i.autocomplete + i.name + i.id);
+    let fields = all.filter(isPassword);
+    // "show password" may put another field in its place: the one with the text sent at that click, or that and more
+    if (!fields.length && sent) fields = all.filter((i) => i.type === 'text' && !isName(i) && !isCode(i) && i.value.startsWith(sent)).slice(0, 1);
+    const pw = fields[0];
+    const texts = (pw ? all.slice(0, all.indexOf(pw)) : all).filter((i) => ['text', 'email', 'tel', reading && 'hidden'].includes(i.type) && !fields.includes(i)
       && !(isCode(i) && (/one-time-code/i.test(i.getAttribute('autocomplete')) || !/user|mail/i.test(i.name + i.id))));
-    const named = texts.find((i) => i.type === 'email' || /user|email|login/i.test(i.autocomplete + i.name + i.id));
-    const user = pw ? texts.at(-1) : named || (loose && texts.length === 1 ? texts[0] : undefined);
-    return { all, user, pw, guess: !pw && user !== named };
+    const named = texts.find(isName);
+    // the last one before the password, but a display name or a company is not the username where a field says it is
+    const user = pw ? texts.findLast((i) => i.getAttribute('autocomplete') === 'username') || texts.findLast(isName) || texts.at(-1) : named || (loose && texts.length === 1 ? texts[0] : undefined);
+    return { fields, user, pw, guess: !pw && user !== named };
   };
 
   const ours = new WeakMap(); // field -> what was filled there
   let filling = false; // the fill focuses the fields; that must not reopen the menu under them
   globalThis.bwliteFill = (username, password, code) => {
     const { user, pw } = loginFields(true);
+    if (pw && password === null) return false; // only the username step can use this login
     let filled = false;
     const set = (el, v) => {
       filling = true;
@@ -121,13 +131,13 @@ if (!globalThis.bwliteFill) {
     if (!again) chrome.runtime.sendMessage({ bwliteSubmit: { ...m, href: location.href } }).catch(() => {});
   };
   function capture() {
-    const { all, user, guess } = loginFields(true);
-    const fields = all.filter(isPassword), pws = fields.filter((i) => i.value);
+    const { fields, user, guess } = loginFields(true, true), pws = fields.filter((i) => i.value);
     // a button on a form that isn't filled in, or whose repeated password differs (Cancel, Show): takes back what an earlier click sent
     const unfinished = pws.length < fields.length || (pws.length > 2 && pws.at(-1).value !== pws.at(-2).value);
     if (unfinished) return send({ username: pws.length ? '' : user?.value.trim() || '', password: '', guess, unfinished });
     const unsure = pws.some(unclear);
     if (!unsure) for (const i of pws) submitted.set(i, i.value);
+    sent = pws.at(-1)?.value || '';
     const username = user?.value.trim() || '';
     // no password yet: the username step of a two-step login, remembered for the password step
     if (pws.length || username) send({ username, password: pws.at(-1)?.value || '', guess, unsure, old: pws.length > 1 ? pws[0].value : undefined });

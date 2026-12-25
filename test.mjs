@@ -554,6 +554,7 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
     ['typed on after a click on Show', [A], [send('alice', ''), send('', '12'), send('', '123456')], none],
     ['typed on after a click on Show, new', [], [send('carol', ''), send('', '12'), send('', '123456')], add('carol', '123456')],
     ['words typed on after a click on Show', [A], [send('alice', ''), send('', 'long'), send('', 'longer')], update('A', 'longer')],
+    ['a new password typed twice after a failed one', [A], [send('alice', 'typo'), change('', 'x', 'x')], none],
     // change-password forms
     ['old and new', [A, B], [change('', 'pw-a', 'x')], update('A', 'x')],
     ['new one is used elsewhere', [A, B], [change('', 'pw-a', 'pw-b')], update('A', 'pw-b')],
@@ -580,6 +581,7 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
     ['masked code after an offer', [], [send('carol', 'x'), next, send('carol', '123456')], none],
     ['masked code, a PIN is saved', [{ ...A, password: '1234' }], [send('alice', 'x'), send('alice', '123456')], none],
     ['masked code, half typed at a click on Show', [A], [send('alice', 'x'), next, send('alice', '12'), send('alice', '123456')], none],
+    ['masked code on the next page, a PIN is saved', [{ ...A, password: '1234' }], [send('alice', 'x'), next, send('alice', '654321')], none],
     ['a PIN for a PIN', [{ ...A, password: '1234' }], [send('alice', '9876')], update('A', '9876')],
     ['a new PIN', [], [send('carol', '9876')], add('carol', '9876')],
   ];
