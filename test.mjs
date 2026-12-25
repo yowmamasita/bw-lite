@@ -3,14 +3,13 @@
 //   node test.mjs --integration
 import assert from 'node:assert/strict';
 import nodeCrypto from 'node:crypto';
-import { createRequire } from 'node:module';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import * as bw from './bw.js';
+import { argon2id, blake2b } from './argon2.js';
 import { mutateAccounts, withStateLock } from './coord.js';
 import { fillTab } from './autofill.js';
 
-globalThis.hashwasm = createRequire(import.meta.url)('./vendor/argon2.umd.min.js');
 const SERVER = process.env.SERVER || 'http://localhost:8099';
 const PASSWORD = 'correct horse battery staple';
 
@@ -26,6 +25,34 @@ await assert.rejects(bw.totp('otpauth://totp/x?secret=&digits=6'), /secret/i);
 const k = crypto.getRandomValues(new Uint8Array(64));
 assert.equal(new TextDecoder().decode(await bw.decrypt(await bw.encrypt('héllo', k), k)), 'héllo');
 await assert.rejects(bw.decrypt(await bw.encrypt('x', k), crypto.getRandomValues(new Uint8Array(64))), /MAC mismatch/);
+// BLAKE2b and Argon2id against fixed vectors, then against Node's own versions (Argon2 is in Node 24.7+)
+const hex = (b) => Buffer.from(b).toString('hex');
+for (const n of [0, 1, 127, 128, 129, 256, 257, 1000]) {
+  const data = nodeCrypto.randomBytes(n);
+  assert.equal(hex(blake2b(data)), nodeCrypto.createHash('blake2b512').update(data).digest('hex'), `blake2b of ${n} bytes`);
+}
+const kdfHex = async (password, kdfIterations, kdfMemory, kdfParallelism) =>
+  hex(await bw.makeMasterKey(password, ' Me@Example.com', { kdf: 1, kdfIterations, kdfMemory, kdfParallelism }));
+// made with hash-wasm 4.12.0, which releases up to 0.4.1 used
+assert.equal(await kdfHex('correct horse battery staple', 3, 64, 4), 'c18768650762e76731e33a65360fe867dfa1322927c11201ad7ee2ec8a2a2b00');
+assert.equal(await kdfHex('correct horse battery staple', 2, 16, 1), '372e697c9cdf776756e46b32d047af8b5d491ba65efd2e399e81b1171b32a5c7');
+assert.equal(await kdfHex('pässwörd 🔑', 6, 32, 3), 'bb654da0ddf401af163bb18f8fe4d648dec9a71d661e25780378f46a8f677d0c');
+assert.equal(await kdfHex('e\u0301', 2, 16, 1), '646978b46957c4a785292e82e976b5a54f2c5c81e06f38955f1d7b8dea53a400');
+if (nodeCrypto.argon2Sync) {
+  const salt = nodeCrypto.randomBytes(32);
+  for (const parallelism of [1, 2, 3, 5, 16]) for (const extra of [0, 7, 131 * parallelism]) for (const iterations of [1, 2, 3]) {
+    for (const [password, length] of [['', 32], ['pässwörd 🔑', 32], ['x'.repeat(300), 100]]) {
+      const memory = 8 * parallelism + extra, message = Buffer.from(password);
+      assert.equal(hex(await argon2id(message, salt, { iterations, memory, parallelism, length })),
+        nodeCrypto.argon2Sync('argon2id', { message, nonce: salt, parallelism, tagLength: length, memory, passes: iterations }).toString('hex'),
+        `argon2id p=${parallelism} m=${memory} t=${iterations}`);
+    }
+  }
+} else console.log('no native Argon2 in this Node: fixed vectors only');
+for (const bad of [{ iterations: 0 }, { memory: 31 }, { parallelism: 0 }, { iterations: undefined }, { memory: NaN }, { memory: 64.5 }]) {
+  await assert.rejects(argon2id(new Uint8Array(8), new Uint8Array(32), { iterations: 1, memory: 64, parallelism: 4, ...bad }), /Bad Argon2 settings/);
+}
+console.log('argon2id ok');
 const jwt = `x.${Buffer.from(JSON.stringify({ sub: 'user' })).toString('base64url')}.x`;
 const oldFetch = globalThis.fetch;
 let savedBody;
