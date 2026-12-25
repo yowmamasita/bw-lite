@@ -564,6 +564,7 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
     ['old one is not saved', [A], [change('', 'outdated', 'x')], none],
     ['typed twice is not old and new', [A], [change('carol', 'x', 'x')], add('carol', 'x')],
     ['typed twice, no username', [A], [change('', 'x', 'x')], none],
+    ['old one of two, after a failed sign-in', [A, { ...B, password: 'pw-a' }], [send('alice', 'typo'), change('', 'pw-a', 'x')], update('A,B', 'x')],
     // unfinished and unclear
     ['taken back', [A], [change('', 'pw-a', 'draft'), unfinished], none],
     ['taken back, then done', [A], [change('', 'pw-a', 'draft'), unfinished, change('', 'pw-a', 'x')], update('A', 'x')],
@@ -585,6 +586,7 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
     ['masked code after a new PIN', [], [send('carol', '9876'), next, send('carol', '654321')], none],
     ['masked code at an address the login is not for', [{ ...A, m: [3], uris: ['https://two.example/login'] }], [send('alice', 'pw-a'), next, send('alice', '123456', { on: '/verify' })], none],
     ['masked code on another address of the site', [{ ...A, m: [1] }], [send('alice', 'pw-a'), next, send('alice', '123456', { on: 'verify.' })], none],
+    ['a long recovery code', [A], [send('alice', 'pw-a'), next, send('alice', '123456789012')], none],
     ['a PIN typed on after a click on Show', [{ ...A, password: '1234' }], [send('alice', '98'), send('alice', '9876')], update('A', '9876')],
     ['a PIN for a PIN', [{ ...A, password: '1234' }], [send('alice', '9876')], update('A', '9876')],
     ['a new PIN', [], [send('carol', '9876')], add('carol', '9876')],

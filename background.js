@@ -158,7 +158,7 @@ chrome.commands.onCommand.addListener(async (command, tab) => {
 // - Who: the username sent along, or the one of the step before (60 s, same site). Once a password was sent it is forgotten,
 //   as the next one may be a second try or, from an account chooser, someone else's; unless that one only goes on from it.
 // - Old and new password together: only logins with that old password, and that username if there is one, can be updated.
-// - A password saved already is not offered. With no username beside it that means saved for any login of the site.
+// - A password saved already is not offered, nor one BW Lite filled in. With no username beside it that means saved for any login of the site.
 // - Digits are taken for a one-time code once any password was sent, or where the saved one is no PIN.
 // One at a time and before the navigation they cause: each one builds on what the last left behind.
 let submitting = Promise.resolve();
@@ -189,7 +189,7 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
     return session.set({ [key]: { at: now, username, url, origin, sent } }); // username step of a two-step login
   }
   const named = !!username;
-  username ||= prev?.username || '';
+  if (!prev?.offer || more) username ||= prev?.username || '';
   const v = await vault();
   if (!v.open || v.neverSave.includes(new URL(url).hostname)) return session.remove(key);
   const logins = forSite(v, url);
@@ -204,7 +204,7 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
     return session.set({ [key]: { at: now, username: '', url, origin, unsure: true, sent: true } });
   }
   // Some sites mask a one-time code without saying what it is.
-  if (/^\d{1,10}$/.test(password) && ((sent && !more) || prev?.unsure || !username || same.some((i) => !digits(i.password)))) return unclear();
+  if (digits(password) && ((sent && !more) || prev?.unsure || !username || same.some((i) => !digits(i.password)))) return unclear();
   const can = same.filter((i) => i.edit !== false); // the others are read-only: shared by an organization
   if (same.length && !can.length) return unclear();
   const offer = can.length ? { kind: 'update', a: can[0].a, id: can[0].id, username: can[0].username,

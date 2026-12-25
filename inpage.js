@@ -39,15 +39,15 @@ if (!globalThis.bwliteFill) {
     // "show password" may put another field in its place: with the text sent at that click, or more
     const revealed = fields.length || !sent ? [] : all.filter((i) => i.type === 'text' && !isCode(i));
     fields = fields.concat(revealed.filter((i) => i.value.startsWith(sent) && (field(i) === sentFrom || !isName(i))).slice(0, 1));
-    const swapped = !fields.length && revealed.some((i) => i.value && field(i) === sentFrom); // the same field with other text: a correction or something else
-    const pw = fields[0];
-    const texts = (pw ? all.slice(0, all.indexOf(pw)) : all).filter((i) => ['text', 'email', 'tel', reading && 'hidden'].includes(i.type) && !fields.includes(i)
+    const swapped = fields.length ? undefined : revealed.find((i) => i.value && field(i) === sentFrom); // the same field with other text: a correction or something else
+    const pw = fields[0] || swapped;
+    const texts = (pw ? all.slice(0, all.indexOf(pw)) : all).filter((i) => ['text', 'email', 'tel', reading && 'hidden'].includes(i.type) && !fields.includes(i) && i !== swapped
       && !(isCode(i) && (/one-time-code/i.test(i.getAttribute('autocomplete')) || !/user|mail/i.test(i.name + i.id))));
     const named = texts.find(isName);
     // the last one before the password, but a display name is not the username where another field clearly is
-    const marked = (i) => i.getAttribute('autocomplete') === 'username', clear = (i) => i.type === 'email' || /mail|username|userid/i.test(i.autocomplete + i.name + i.id)
-      || [i.name, i.id].some((n) => /(^|[^a-z])(user|login|account)\]?$/i.test(n));
-    const user = pw ? texts.findLast(marked) || (reading && all.find((i) => marked(i) && i.value)) || texts.findLast(clear) || texts.at(-1) : named || (loose && texts.length === 1 ? texts[0] : undefined);
+    const marked = (i) => i.getAttribute('autocomplete') === 'username', clear = (i) => i.type === 'email' || /mail|username|userid/i.test(i.autocomplete + i.name + i.id);
+    const likely = (i) => [i.name, i.id].some((n) => /(^|[^a-z])(user|login|account)\]?$/i.test(n));
+    const user = pw ? texts.findLast(marked) || (reading && all.find((i) => marked(i) && i.value)) || texts.findLast(clear) || texts.findLast(likely) || texts.at(-1) : named || (loose && texts.length === 1 ? texts[0] : undefined);
     return { fields, swapped, user, pw, guess: !pw && user !== named };
   };
 
@@ -140,12 +140,13 @@ if (!globalThis.bwliteFill) {
     // a button on a form that isn't filled in, or whose repeated password differs (Cancel, Show): takes back what an earlier click sent
     const unfinished = pws.length < fields.length || (pws.length > 2 && pws.at(-1).value !== pws.at(-2).value);
     if (unfinished) return send({ username: pws.length ? '' : user?.value.trim() || '', password: '', guess, unfinished });
-    const unsure = swapped || pws.some(unclear);
+    // a password filled from the vault is saved already, whoever's it is
+    const unsure = !!swapped || pws.some(unclear) || (pws.length > 0 && ours.get(pws.at(-1)) === pws.at(-1).value);
     if (!unsure) for (const i of pws) submitted.set(i, i.value);
     if (pws.length) [sent, sentFrom] = [pws.at(-1).value, field(pws.at(-1))];
-    const username = user?.value.trim() || '';
+    const username = user && !(isCode(user) && /^\d+$/.test(user.value)) ? user.value.trim() : '';
     // no password yet: the username step of a two-step login, remembered for the password step
-    if (pws.length || username) send({ username, password: pws.at(-1)?.value || '', guess, unsure, old: pws.length > 1 ? pws[0].value : undefined });
+    if (pws.length || username || swapped) send({ username, password: pws.at(-1)?.value || '', guess, unsure, old: pws.length > 1 ? pws[0].value : undefined });
   }
   document.addEventListener('submit', capture, true);
   document.addEventListener('keydown', (e) => e.key === 'Enter' && e.target instanceof HTMLInputElement && capture(), true);
