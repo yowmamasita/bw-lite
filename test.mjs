@@ -30,6 +30,12 @@ if (process.argv.includes('--package')) {
         await visit(join(dirname(path), ref));
       }
     };
+    // what the stores refuse a manifest for; Mozilla runs its full linter on every upload
+    assert.equal(m.manifest_version, 3);
+    assert.ok(m.name && m.name.length <= 45 && m.description && m.description.length <= 132, 'name and description');
+    assert.match(m.version, /^(0|[1-9]\d{0,8})(\.(0|[1-9]\d{0,8})){1,3}$/);
+    const gecko = m.browser_specific_settings.gecko;
+    assert.ok(/^[\w.-]+@[\w.-]+$/.test(gecko.id) && gecko.strict_min_version && gecko.data_collection_permissions.required.length, 'Firefox settings');
     const b = m.background;
     assert.deepEqual(b.service_worker ? [b.service_worker] : b.scripts, ['background.js']);
     assert.equal('service_worker' in b, dir === 'dist/bw-lite', 'Firefox has no service worker');

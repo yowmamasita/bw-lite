@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 const ADDON_ID = JSON.parse(await readFile(new URL('manifest.json', import.meta.url), 'utf8')).browser_specific_settings.gecko.id;
 
 async function request(what, url, options) {
-  const r = await fetch(url, options), text = await r.text();
+  const r = await fetch(url, { signal: AbortSignal.timeout(120e3), ...options }), text = await r.text();
   if (!r.ok) throw new Error(`${what} failed (${r.status}): ${text.slice(0, 2000)}`);
   return JSON.parse(text);
 }
@@ -19,6 +19,7 @@ async function request(what, url, options) {
 async function poll(what, check, interval) {
   for (const end = Date.now() + 300e3; Date.now() < end;) {
     const done = await check();
+    if (Date.now() >= end) break; // too late to act on
     if (done) return done;
     await new Promise((resolve) => setTimeout(resolve, interval));
   }
