@@ -1058,16 +1058,16 @@ function saveView() {
   // Asks the server first: another window's save may not have reached the list. The other vaults' lists are only as new as their
   // last sync, so a match there asks instead of dropping the login; they are read from the session because one may have been
   // unlocked after this window opened.
-  let anyway = false;
+  let anyway; // the vault that was asked about
   const isSaved = async (a) => {
     await syncAccount(a);
     const lists = await session.get(accounts.map((x) => `${x.id}:list`));
     const has = ({ id }) => JSON.parse(lists[`${id}:list`] || '[]').some((i) => i.password === password
       && (i.username || '').toLowerCase() === (username || '').toLowerCase() && bw.matches(i, `${origin}/`, equiv.get(id)));
     if (has(a)) return true;
-    const other = !anyway && accounts.find(has);
+    const other = anyway !== a.id && accounts.find(has);
     if (other) {
-      anyway = true;
+      anyway = a.id;
       throw new Error(`Already saved in ${other.label}. Save again to add it to ${a.label} too`);
     }
     return false;
