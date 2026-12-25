@@ -165,8 +165,11 @@ if (!globalThis.bwliteFill) {
     const text = JSON.stringify(m), again = text === last && Date.now() - lastAt < 1000;
     [last, lastAt] = [text, Date.now()];
     if (!again) chrome.runtime.sendMessage({ bwliteSubmit: { ...m, href: location.href } }).catch(() => {});
+    return !again;
   };
+  let look; // what the last click did, once the page has handled it; before the next click or key at the latest
   function capture(button) {
+    look?.();
     const { fields, user, guess } = loginFields(true, true), pws = fields.filter((i) => i.value);
     for (const i of pws) typed.add(i.value);
     // a button on a form that isn't filled in, or whose repeated password differs (Cancel, Show): takes back what an earlier click sent
@@ -182,11 +185,23 @@ if (!globalThis.bwliteFill) {
     if (pws.length > 1 && button?.type === 'button' && [...button.form?.elements || []].some((i) => i.type === 'submit')) return send({ username: '', password: '', unfinished: true });
     const username = user && !(isCode(user) && (pws.length ? /^\d+$/.test(user.value) : !user.value.includes('@'))) ? user.value.trim() : '';
     // no password yet: the username step of a two-step login, remembered for the password step
-    if (pws.length || username) send({ username, password: pws.at(-1)?.value || '', guess, unsure, old: pws.length > 1 ? pws[0].value : undefined });
+    const news = (pws.length || username) && send({ username, password: pws.at(-1)?.value || '', guess, unsure, old: pws.length > 1 ? pws[0].value : undefined });
+    // A click that changed a password field's type, or put another with the same text in its place, was on Show or Hide: nothing was sent.
+    if (!news || !button || !pws.length) return;
+    const was = pws.map((i) => [i, i.type, i.value]);
+    look = () => {
+      look = null;
+      const inputs = [...document.querySelectorAll('input')];
+      if (!was.some(([i, type, v]) => (i.isConnected ? i.type !== type && i.value === v : inputs.some((x) => x.value === v)))) return;
+      last = ''; // the same again is the submission
+      chrome.runtime.sendMessage({ bwliteSubmit: { username: '', password: '', onlyShown: true } }).catch(() => {});
+    };
+    setTimeout(() => look?.());
   }
   document.addEventListener('submit', () => capture(), true);
   document.addEventListener('keydown', (e) => e.key === 'Enter' && e.target instanceof HTMLInputElement && capture(), true);
   document.addEventListener('click', (e) => {
+    look?.();
     const button = e.isTrusted && e.target.closest?.('button, input[type=submit], [role=button]');
     if (button) capture(button);
   }, true);

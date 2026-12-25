@@ -189,6 +189,8 @@ const PAGES = {
   '/maskedretry': `<form id=f><input id=user name=username><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><button id=go>Sign in</button></form><script>f.onsubmit=(e)=>{e.preventDefault();if(window.n)history.pushState(0,'','/home');else{window.n=1;pw.value=''}}</script>`,
   '/workspaces': `<form id=f><input id=user name=username><input id=pw type=password name=password><button id=go>Sign in</button></form><a id=space href=/plain hidden>Acme</a><script>f.onsubmit=(e)=>{e.preventDefault();space.hidden=false}</script>`,
   '/workspacesapp': `<input id=user name=username><input id=pw type=password name=password><button type=button id=go onclick="space.hidden=false">Sign in</button><a id=space href=/plain hidden>Acme</a>`,
+  '/forgot': `<form method=post action=/welcome><input id=user name=username><input id=pw type=password name=password><button type=button id=show onclick="pw.type=pw.type==='text'?'password':'text'">Show</button><a id=forgot href=/plain>Forgot password?</a><button id=go>Sign in</button></form>`,
+  '/forgotswap': `<form method=post action=/welcome><input id=user name=username><input id=pw type=password name=password><button type=button id=show onclick="const n=pw.cloneNode();n.type=pw.type==='text'?'password':'text';n.value=pw.value;pw.replaceWith(n)">Show</button><a id=forgot href=/plain>Forgot password?</a><button id=go>Sign in</button></form>`,
   '/shownrename': `<input id=user name=username><input id=secret name=password type=password><button id=show onclick="secret.type='text'">Show</button><button id=go onclick="secret.name='code';secret.value='';this.id='verify'">Next</button>`,
   '/saveout': `<form method=post action=/welcome><input id=old type=password name=current_password><input id=pw type=password name=new_password minlength=8 required><button id=go>Save</button><button type=button id=out onclick="this.form.submit()">Save and sign out</button></form>`,
   '/step2help': `<form method=post action=/welcome><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><a id=help href=/plain target=_blank>Need help?</a><button id=go>Sign in</button></form>`,
@@ -286,7 +288,10 @@ async function chrome(bin, profile) {
       targetId, sessionId, eval: evaluate,
       async click(selector, at) {
         const [x, y] = at || await evaluate(center, selector);
-        for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) await cdp('Input.dispatchMouseEvent', { type, x, y, button: type === 'mouseMoved' ? 'none' : 'left', clickCount: 1 });
+        // Chrome answers with the next frame. It takes no clicks before a page has painted, so the first is waited for.
+        const mouse = (type, button) => cdp('Input.dispatchMouseEvent', { type, x, y, button, clickCount: 1 });
+        await mouse('mouseMoved', 'none');
+        await Promise.all([mouse('mousePressed', 'left'), mouse('mouseReleased', 'left')]);
       },
       type: (text) => cdp('Input.insertText', { text }),
       async press(key) {
@@ -364,7 +369,11 @@ async function firefox(bin, profile) {
         const [x, y] = (at || await evaluate(center, selector)).map(Math.round);
         await send('input.performActions', { context, actions: [{ type: 'pointer', id: 'm', actions: [{ type: 'pointerMove', x, y }, { type: 'pointerDown', button: 0 }, { type: 'pointerUp', button: 0 }] }] });
       },
-      type: (text) => keys([...text].flatMap((value) => [{ type: 'keyDown', value }, { type: 'keyUp', value }])),
+      // the first character as a key press, the rest at once: Firefox waits after every key
+      async type(text) {
+        await keys([{ type: 'keyDown', value: text[0] }, { type: 'keyUp', value: text[0] }]);
+        if (text.length > 1) await evaluate((t) => { document.execCommand('insertText', false, t); }, text.slice(1));
+      },
       press: (key) => keys([{ type: 'keyDown', value: KEYS[key][3] }, { type: 'keyUp', value: KEYS[key][3] }]),
       close: () => send('browsingContext.close', { context }).catch(() => {}),
       shot: async (file) => writeFile(file, Buffer.from((await send('browsingContext.captureScreenshot', { context })).data, 'base64')),
@@ -1397,6 +1406,25 @@ test('Cancel on a filled-in password change offers nothing, Save does', async ()
     assert.equal(await has(p, 'bwlite-save'), offered);
     assert.equal(JSON.stringify(await storage(s, 'session')).includes('pw-given-up'), offered);
     if (offered) { const w = await reviewSave(p); await button(w, 'Not now'); await gone(w); }
+    await p.close();
+  }
+  await s.close();
+});
+
+for (const page of ['/forgot', '/forgotswap']) for (const clicks of [1, 2]) test(`a password that was only ${clicks > 1 ? 'shown and hidden again' : 'shown'} was not sent: ${page}`, async () => {
+  const s = await popupTab();
+  for (const sends of [false, true]) {
+    const p = await visit(url('step', page));
+    await p.click('#user'); await p.type('forgetful');
+    await p.click('#pw'); await p.type('pw-half');
+    await p.press('Escape');
+    for (let k = 0; k < clicks; k++) await p.click('#show');
+    await p.click(sends ? '#go' : '#forgot');
+    await waitAt(p, sends ? '/welcome' : '/plain');
+    if (sends) await bar(p);
+    else await sleep(300);
+    assert.equal(await has(p, 'bwlite-save'), sends);
+    assert.equal(JSON.stringify(await storage(s, 'session')).includes('pw-half'), sends);
     await p.close();
   }
   await s.close();

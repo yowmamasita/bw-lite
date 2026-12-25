@@ -154,6 +154,7 @@ chrome.commands.onCommand.addListener(async (command, tab) => {
 // session storage pending:<tabId> -> { at, username, url, origin, offer? }: the service worker is stopped when idle,
 // often between the two steps of a two-step login
 // What is offered (the table in test.mjs has a row for each case); anything else is offered nothing:
+// - A click that only showed or hid the password is no submission.
 // - The latest submission counts. One that is unfinished or unclear takes back what an earlier one would have offered;
 //   an offer that is on the screen already is the user's to answer, except that an unclear or newer one replaces it.
 // - Who: the username sent along, or the one of the step before (60 s, same site). Once a password was sent it is forgotten,
@@ -166,13 +167,15 @@ let submitting = Promise.resolve();
 const digits = (s) => /^\d+$/.test(s);
 async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, credentials) {
   if (!credentials || typeof credentials !== 'object') return;
-  let { username, password, href, guess, unsure, unfinished, old: current } = credentials;
+  let { username, password, href, guess, unsure, unfinished, onlyShown, old: current } = credentials;
   if (!Number.isInteger(tabId) || !http(url) || typeof username !== 'string' || typeof password !== 'string') return;
   let page;
   try { page = new URL(url); } catch { return; }
   const now = Date.now(), origin = page.origin, key = `pending:${tabId}`;
   const { [key]: old } = await session.get(key);
   const prev = old && now - old.at <= 60e3 && old.origin === origin ? old : null;
+  // Not sent after all: what follows may go on from it, but it is not offered. Unless the same one was sent before.
+  if (onlyShown) return prev?.offer && !prev.again ? session.set({ [key]: { ...prev, shown: true } }) : undefined;
   // Unclear whose or what this password is: offer nothing rather than the wrong thing.
   // a password was sent a moment ago, also on another address of the site
   const sent = !!(old && now - old.at <= 60e3 && (old.offer || old.sent) && bw.baseDomain(new URL(old.origin).hostname) === bw.baseDomain(page.hostname));
@@ -213,24 +216,32 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
     choices: can.map((i) => ({ a: i.a, id: i.id, name: i.name, username: i.username, uris: i.uris, rev: i.rev })) } : { kind: 'add', username };
   await dropOffers(tabId, { ...offer, password }); // this one is newer
   // domain: sign-in often lands on another subdomain (login.example.com -> app.example.com)
-  await session.set({ [key]: { at: now, username, url, origin, offer: { ...offer, password, origin, domain: bw.baseDomain(page.hostname) } } });
+  const again = !!prev?.offer && !prev.shown && prev.offer.password === password;
+  await session.set({ [key]: { at: now, username, url, origin, again, offer: { ...offer, password, origin, domain: bw.baseDomain(page.hostname) } } });
   // a single-page app may have moved on before this was stored; onUpdated then found nothing to offer
   const from = frameId === 0 ? href : tabUrl; // where the tab was; a frame knows only its own address
   const tab = typeof from === 'string' && await chrome.tabs.get(tabId).catch(() => null);
-  if (tab?.status === 'complete' && tab.url && tab.url !== from) await offerSave(tabId, tab);
+  // after what this tab has sent since: that this was only a click on Show, or a newer password
+  if (tab?.status === 'complete' && tab.url && tab.url !== from) submitting = submitting.catch(() => {}).then(() => offerSave(tabId, tab)).catch(() => {});
 }
 chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   if (info.url || info.status === 'complete') badge(tabId, tab.url);
   // loaded, or a single-page app moved to another URL
   if (!(info.status === 'complete' || (info.url && tab.status === 'complete'))) return;
-  await submitting;
-  await forgetOffer(tabId, (key, offer) => offer.expires <= Date.now()); // left behind by a page that is gone
-  await offerSave(tabId, tab);
+  await (submitting = submitting.catch(() => {}).then(async () => { // in turn: a submission must not change what this reads
+    await forgetOffer(tabId, (key, offer) => offer.expires <= Date.now()); // left behind by a page that is gone
+    await offerSave(tabId, tab);
+  }));
 });
 async function offerSave(tabId, tab) {
   const name = `pending:${tabId}`;
   const p = await withStateLock(async () => {
     const { [name]: pending } = await session.get(name);
+    if (pending?.shown) { // only looked at: as if just the username had been given
+      const { offer, shown, again, ...rest } = pending;
+      await session.set({ [name]: rest });
+      return null;
+    }
     // offered once, or dropped; a password on its own after it may be a second try or, from an account chooser, someone else's
     if (pending?.offer) await session.set({ [name]: { at: pending.at, username: '', url: pending.url, origin: pending.origin, unsure: true, sent: true } });
     return pending;
@@ -268,6 +279,7 @@ async function barGone(tabId, key, left) {
   if (left && offer?.tabId === tabId && !offer.opened && !s[name]?.offer && !(s[name]?.at > offer.expires - 60e3) && Date.now() - (offer.expires - 60e3) < 3000) {
     const { tabId: _, expires, ...rest } = offer;
     await session.set({ [name]: { at: Date.now(), username: '', url: offer.origin, origin: offer.origin, offer: rest } });
+    if (!await chrome.tabs.get(tabId).catch(() => null)) await session.remove(name); // it left because the tab was closed
   }
   await forgetOffer(tabId, (k) => k === key);
 }

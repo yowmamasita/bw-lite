@@ -463,7 +463,13 @@ assert.ok(sentTabs.length > before, 'the current-origin login can create a save 
     { tab: { id: 8, url: at }, frameId: 3, url: 'https://two.example/frame' });
   await submit('https://two.example/home');
   assert.equal(bars(), 0, 'nothing moved yet');
+  await sessionStore.remove('pending:8');
+  const looked = submit('https://two.example/login'); // a click on Show, and the page moved on before that was stored
+  await Promise.all([looked, sendRuntime({ bwliteSubmit: { username: '', password: '', onlyShown: true } }, { tab: { id: 8, url: 'https://two.example/login' }, frameId: 3, url: 'https://two.example/frame' })]);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(bars(), 0, 'only shown');
   await submit('https://two.example/login');
+  await new Promise((r) => setTimeout(r, 20)); // it is offered after what the tab sent since
   assert.equal(bars(), 1, 'moved on already');
   chrome.tabs.get = get;
   sentTabs.splice(sentTabs.findIndex(([id]) => id === 8), 1);
@@ -519,7 +525,7 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
   const A = { id: 'A', username: 'alice', password: 'pw-a' }, B = { id: 'B', username: 'bob', password: 'pw-b' };
   const next = 'next', wait = 'wait'; // the page moved on; more than a minute passed
   const send = (username, password, more) => ({ username, password, ...more }), change = (username, old, password) => send(username, password, { old });
-  const unfinished = send('', '', { unfinished: true }), unclear = send('', '1234', { unsure: true });
+  const shown = send('', '', { onlyShown: true }), unfinished = send('', '', { unfinished: true }), unclear = send('', '1234', { unsure: true });
   const none = null, add = (username, password) => `add ${username} ${password}`, update = (ids, password) => `update ${ids} ${password}`;
   const rows = [
     // a sign-in with its username
@@ -569,6 +575,15 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
     ['typed twice is not old and new', [A], [change('carol', 'x', 'x')], add('carol', 'x')],
     ['typed twice, no username', [A], [change('', 'x', 'x')], none],
     ['old one of two, after a failed sign-in', [A, { ...B, password: 'pw-a' }], [send('alice', 'typo'), change('', 'pw-a', 'x')], update('A,B', 'x')],
+    // Show and Hide
+    ['only shown', [A], [send('alice', 'half'), shown], none],
+    ['shown, then sent', [A], [send('alice', 'x'), shown, send('alice', 'x')], update('A', 'x')],
+    ['shown, finished and sent', [A], [send('alice', 'ha'), shown, send('alice', 'half')], update('A', 'half')],
+    ['sent, then shown while the page loads', [A], [send('alice', 'x'), send('alice', 'x'), shown], update('A', 'x')],
+    ['shown, hidden, then sent', [A], [send('alice', 'x'), shown, send('alice', 'x'), shown, send('alice', 'x')], update('A', 'x')],
+    ['shown and hidden', [A], [send('alice', 'x'), shown, send('alice', 'x'), shown], none],
+    ['two steps, shown, then sent', [A], [send('alice', ''), next, send('', 'x'), shown, send('', 'x')], update('A', 'x')],
+    ['two steps, shown, the page moves on its own, then sent', [A], [send('alice', ''), next, send('', 'x'), shown, next, send('', 'x')], update('A', 'x')],
     // unfinished and unclear
     ['taken back', [A], [change('', 'pw-a', 'draft'), unfinished], none],
     ['taken back, then done', [A], [change('', 'pw-a', 'draft'), unfinished, change('', 'pw-a', 'x')], update('A', 'x')],
@@ -656,6 +671,17 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
   assert.equal(sessionStore.data.get('pending:13').username, 'alice', 'a newer sign-in is not replaced by the old offer');
   await moved();
   assert.deepEqual(offers(), []);
+  // the page left with its bar: a redirect keeps the offer for the next page, a closed tab must not leave its password behind
+  for (const open of [true, false]) {
+    await fresh([A]);
+    await sendRuntime({ bwliteSubmit: send('alice', 'left-over') }, tab);
+    await moved();
+    const get = chrome.tabs.get;
+    if (!open) chrome.tabs.get = async () => { throw new Error('No tab with id'); };
+    await sendRuntime({ bwliteSaveDrop: sessionStore.data.get('bar:13'), left: true }, tab);
+    chrome.tabs.get = get;
+    assert.equal(JSON.stringify([...sessionStore.data.values()]).includes('left-over'), open);
+  }
 }
 console.log('background cache, write, RP, and save-scope checks ok');
 
