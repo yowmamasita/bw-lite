@@ -141,8 +141,9 @@ chrome.commands.onCommand.addListener(async (command, tab) => {
   const v = await vault();
   const items = forSite(v, tab.url).filter((i) => !i.reprompt); // re-prompt logins need the master password, in the popup
   if (!items.length) return chrome.action.openPopup().catch(() => {}); // locked or nothing saved: show why
-  // One that only holds a passkey would leave the password step to another login: only when there is no other.
-  const item = items.find((i) => i.password || !i.passkeys) || items[0];
+  const [item] = items;
+  // it only holds a passkey: the next login may be someone else's, so ask in the popup
+  if (!item.password && item.passkeys) return chrome.action.openPopup().catch(() => {});
   const open = await stillOpen(item);
   const code = item.totp ? (await bw.totp(item.totp).catch(() => null))?.code || null : null;
   if (await fillTab(tab.id, item, v.equiv.get(item.a), code, open)) await markUsed(item);
@@ -156,7 +157,7 @@ chrome.commands.onCommand.addListener(async (command, tab) => {
 // - The latest submission counts. One that is unfinished or unclear takes back what an earlier one would have offered;
 //   an offer that is on the screen already is the user's to answer, except that an unclear or newer one replaces it.
 // - Who: the username sent along, or the one of the step before (60 s, same site). Once a password was sent it is forgotten,
-//   as the next one may be a second try or, from an account chooser, someone else's; unless that one only goes on from it.
+//   as the next one may be a second try or, from an account chooser, someone else's; unless that one is the same or goes on from it.
 // - Old and new password together: only logins with that old password, and that username if there is one, can be updated.
 // - A password saved already is not offered, nor one BW Lite filled in. With no username beside it that means saved for any login of the site.
 // - Digits are taken for a one-time code once any password was sent, or where the saved one is no PIN.
@@ -178,7 +179,7 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
   const unclear = async () => { await dropOffers(tabId); await session.set({ [key]: { at: now, username: '', url, origin, unsure: true, sent: sent || !!password } }); };
   const changing = current && current !== password; // and not a new password typed twice
   // typed on after a click on "show password", or all the same again
-  const more = prev?.offer && password.startsWith(prev.offer.password) && (password !== prev.offer.password || username === prev.username);
+  const more = prev?.offer && password.startsWith(prev.offer.password);
   if (unsure || (password && !username && !changing && (prev?.unsure || (prev?.offer && !more)))) return unclear();
   if (!password) {
     if (unfinished && prev?.offer) return session.set({ [key]: { at: now, username: '', url, origin, unsure: true, sent } });

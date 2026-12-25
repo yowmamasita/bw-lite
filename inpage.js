@@ -24,25 +24,27 @@ if (!globalThis.bwliteFill) {
     const kind = i.getAttribute('autocomplete') || '', name = `${i.name} ${i.id}`;
     return /one-time-code/i.test(kind) || (!/password/i.test(kind) && !/passw|pwd/i.test(name) && /(^|[^a-zA-Z])t?otp|O(TP|tp)|2fa|2FA|mfa|M(FA|fa)/.test(name));
   };
-  const isPassword = (i) => !isCode(i) && (i.type === 'password' || (i.type === 'text' && passwords.get(i) === identity(i)));
+  // "Show password" changes the type, or puts another field in its place that says what it is or has the same telling name.
+  // Any other name proves nothing: the next step may use it for the username.
+  const secrets = new Set(), field = (i) => `${i.name}\n${i.id}`; // name and id of each password field seen here
+  const isPassword = (i) => !isCode(i) && (i.type === 'password' || (i.type === 'text' && (passwords.get(i) === identity(i)
+    || /(current|new)-password/i.test(i.getAttribute('autocomplete'))
+    || (/pass|pwd|secret|pin|old|current|new/i.test(field(i)) && secrets.has(field(i)) && !/user|mail/i.test(i.getAttribute('autocomplete'))))));
   // Other digits in an unmasked field that already sent a password: a second PIN or the next step's code, nobody can tell.
   // (Longer ones are the same PIN, sent early by the click on "show password".)
   const unclear = (i) => i.type === 'text' && submitted.has(i) && !i.value.startsWith(submitted.get(i)) && /^\d{4,10}$/.test(i.value);
   let sent = ''; // the last password sent from this page
-  const secrets = new Set(), fromVault = new Set(); // name and id of each password field seen here; passwords filled from the vault
-  const field = (i) => (i.name || i.id) && `${i.name}\n${i.id}`;
+  const fromVault = new Set(); // passwords filled in here
   const loginFields = (loose, reading) => {
     const root = document.activeElement?.closest('form') || document;
     const all = [...root.querySelectorAll('input')].filter((i) => visible(i, reading));
-    for (const i of all) if (i.type === 'password') (passwords.set(i, identity(i)), field(i) && secrets.add(field(i)));
+    for (const i of all) if (i.type === 'password') (passwords.set(i, identity(i)), secrets.add(field(i)));
     const isName = (i) => i.type === 'email' || /user|mail|login/i.test(i.autocomplete + i.name + i.id);
     let fields = all.filter(isPassword);
-    // "show password" may put another field in its place: with the text sent at that click, or more
-    const revealed = all.filter((i) => i.type === 'text' && !isCode(i) && !fields.includes(i)), replaced = (i) => secrets.has(field(i)) && i.type !== 'email' && i.getAttribute('autocomplete') !== 'username';
-    if (!fields.length && sent) fields = revealed.filter((i) => i.value.startsWith(sent) && (replaced(i) || !isName(i))).slice(0, 1);
-    const swapped = revealed.find((i) => !fields.includes(i) && replaced(i)); // the same field with other text: a correction or something else
-    const pw = all.find((i) => i === swapped || fields.includes(i));
-    const texts = (pw ? all.slice(0, all.indexOf(pw)) : all).filter((i) => ['text', 'email', 'tel', reading && 'hidden'].includes(i.type) && !fields.includes(i) && i !== swapped
+    // one put in its place that says nothing: it has the text sent at that click, or more
+    if (!fields.length && sent) fields = all.filter((i) => i.type === 'text' && !isCode(i) && !isName(i) && i.value.startsWith(sent)).slice(0, 1);
+    const pw = fields[0];
+    const texts = (pw ? all.slice(0, all.indexOf(pw)) : all).filter((i) => ['text', 'email', 'tel', reading && 'hidden'].includes(i.type) && !fields.includes(i)
       && !(isCode(i) && (/one-time-code/i.test(i.getAttribute('autocomplete')) || !/user|mail/i.test(i.name + i.id))));
     const named = texts.find(isName);
     // the last one before the password, but a display name is not the username where another field clearly is
@@ -51,7 +53,7 @@ if (!globalThis.bwliteFill) {
     const last = (test) => texts.findLast((i) => test(i) && !isCode(i)); // a code only where there is nothing else
     const user = pw ? last(marked) || (reading && all.find((i) => marked(i) && i.value)) || last(clear) || last(likely) || last(() => true) || texts.at(-1)
       || (reading && [...root.querySelectorAll('input[type=hidden]')].find((i) => i.value && /^(user(name)?|login|e?mail)$/i.test(i.name))) || undefined : named || (loose && texts.length === 1 ? texts[0] : undefined);
-    return { fields, swapped, user, pw, guess: !pw && user !== named };
+    return { fields, user, pw, guess: !pw && user !== named };
   };
 
   const ours = new WeakMap(); // field -> what was filled there
@@ -139,17 +141,17 @@ if (!globalThis.bwliteFill) {
     if (!again) chrome.runtime.sendMessage({ bwliteSubmit: { ...m, href: location.href } }).catch(() => {});
   };
   function capture() {
-    const { fields, swapped, user, guess } = loginFields(true, true), pws = fields.filter((i) => i.value);
+    const { fields, user, guess } = loginFields(true, true), pws = fields.filter((i) => i.value);
     // a button on a form that isn't filled in, or whose repeated password differs (Cancel, Show): takes back what an earlier click sent
     const unfinished = pws.length < fields.length || (pws.length > 2 && pws.at(-1).value !== pws.at(-2).value);
     if (unfinished) return send({ username: pws.length ? '' : user?.value.trim() || '', password: '', guess, unfinished });
     // a password filled from the vault is saved already, whoever's it is
-    const unsure = !!swapped || pws.some(unclear) || fromVault.has(pws.at(-1)?.value);
+    const unsure = pws.some(unclear) || fromVault.has(pws.at(-1)?.value);
     if (!unsure) for (const i of pws) submitted.set(i, i.value);
     if (pws.length) sent = pws.at(-1).value;
     const username = user && !(isCode(user) && (pws.length ? /^\d+$/.test(user.value) : !user.value.includes('@'))) ? user.value.trim() : '';
     // no password yet: the username step of a two-step login, remembered for the password step
-    if (pws.length || username || swapped) send({ username, password: pws.at(-1)?.value || '', guess, unsure, old: pws.length > 1 ? pws[0].value : undefined });
+    if (pws.length || username) send({ username, password: pws.at(-1)?.value || '', guess, unsure, old: pws.length > 1 ? pws[0].value : undefined });
   }
   document.addEventListener('submit', capture, true);
   document.addEventListener('keydown', (e) => e.key === 'Enter' && e.target instanceof HTMLInputElement && capture(), true);

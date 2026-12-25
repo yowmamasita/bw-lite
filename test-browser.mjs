@@ -129,6 +129,9 @@ const PAGES = {
   '/hiddenplain': `<form method=post action=/welcome><input type=hidden name=username value=bob@fixed><input type=password id=old><input type=password id=pw><button id=go>Change</button></form>`,
   '/signupcode': `<form method=post action=/welcome><input id=mail type=email name=email><input id=code name=email_otp><input id=pw type=password name=password><button id=go>Sign up</button></form>`,
   '/autosubmit': `<form method=post action=/welcome><input name=username value=m1 readonly><input id=pw type=password name=password oninput="this.form.requestSubmit()"></form>`,
+  '/reused': `<div id=box><input id=field type=password placeholder=Password><button type=button id=go onclick="box.innerHTML='<input id=field type=text autocomplete=email placeholder=Email>'">Back</button></div>`,
+  '/bareold': `<form method=post action=/welcome><input type=password autocomplete=current-password id=a><button type=button id=show onclick="const n=document.createElement('input');n.autocomplete='current-password';n.value=a.value;a.replaceWith(n)">Show</button><input id=pw type=password autocomplete=new-password><button id=go>Change</button></form>`,
+  '/step2show': `<form method=post action=/welcome><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><button id=go>Sign in</button></form>`,
   '/company2': `<form method=post action=/welcome><input id=company name=login_company><input id=acct name=kunde><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
   '/recovery': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.type='text';pw.name='recovery_code';pw.value='';this.id='verify'">Next</button>`,
   '/swap2': `<form method=post action=/welcome><input id=user type=email name=email><input id=pw type=password name=user[password]><button type=button id=show onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;pw.replaceWith(n)">Show</button><button id=go>Sign in</button></form>`,
@@ -532,7 +535,7 @@ test('shortcut fills the top login, but never a re-prompt one, and survives a st
   let p = await shortcut('site');
   await until('the fill', async () => (await value(p, '#pw')) === 'pw-ben');
   await p.close();
-  // one that only holds a passkey has nothing to fill, even when it was used last
+  // one that only holds a passkey was used last: the next one may be someone else's
   const s = await popupTab();
   const [k, v, used] = await s.eval(async () => {
     const all = await chrome.storage.session.get(null), { used } = await chrome.storage.local.get('used');
@@ -543,7 +546,8 @@ test('shortcut fills the top login, but never a re-prompt one, and survives a st
     return [k, v, used];
   });
   p = await shortcut('site');
-  await until('the fill past the passkey', async () => (await value(p, '#pw')) === 'pw-ben');
+  await sleep(500);
+  assert.equal(await value(p, '#pw'), ''); // not the next login's
   await p.close();
   // the only one there is, but the browser filled another login: not its username beside that password
   await s.eval(async (k) => {
@@ -955,6 +959,49 @@ test('a username field that takes the place of a password field does not get the
   await p.close();
 }, 'Chrome');
 
+test('an email field that reuses the id of the password field gets the username', async () => {
+  const p = await visit(url('site', '/reused'));
+  await p.click('#field');
+  await p.press('Escape');
+  await p.click('#go');
+  const popup = await toolbarPopup(p);
+  await button(popup, 'Fill');
+  await gone(popup);
+  assert.ok(!['', 'pw-ben'].includes(await value(p, '#field')));
+  await p.close();
+}, 'Chrome');
+
+test('Fill keeps out of the new password when the current one was shown in a field without a name', async () => {
+  const p = await visit(url('site', '/bareold'));
+  await p.click('#show');
+  const popup = await toolbarPopup(p);
+  await button(popup, 'Fill');
+  await gone(popup);
+  assert.deepEqual([await value(p, 'input'), await value(p, '#pw')], ['pw-ben', '']);
+  await p.close();
+}, 'Chrome');
+
+test('a look at the password with Show does not lose the offer of a two-step login', async () => {
+  const p = await visit(url('step', '/step1'));
+  await p.click('#user'); await p.type('look@step.example');
+  await p.click('#go');
+  await waitAt(p, '/step2');
+  await p.eval(() => { location.href = '/step2show'; });
+  await waitAt(p, '/step2show');
+  await p.click('#pw'); await p.type('pw-look');
+  await p.press('Escape');
+  await p.click('#show');
+  await sleep(1200);
+  await p.click('#go');
+  await waitAt(p, '/welcome');
+  await bar(p);
+  const w = await reviewSave(p);
+  await shows(w, 'Save the login for look@step.example?');
+  await button(w, 'Not now');
+  await gone(w);
+  await p.close();
+});
+
 test('a page that submits as soon as it is filled gets no offer', async () => {
   const p = await visit(url('multi', '/autosubmit'));
   const popup = await toolbarPopup(p);
@@ -1055,7 +1102,7 @@ for (const code of ['654321', 'AB12CD']) test(`a code sent by email is not a use
   await p.close();
 });
 
-for (const page of ['/swap', '/swap2', '/swap3']) test(`a password corrected in the field that Show put in its place is not offered as it was: ${page.slice(1)}`, async () => {
+for (const page of ['/swap', '/swap2', '/swap3']) test(`a password corrected in the field that Show put in its place is offered as corrected: ${page.slice(1)}`, async () => {
   const p = await visit(url('step', page));
   await p.click(page === '/swap3' ? '#acct' : '#user'); await p.type('swap@step.example');
   await p.click('#pw'); await p.type('wrng');
@@ -1065,8 +1112,12 @@ for (const page of ['/swap', '/swap2', '/swap3']) test(`a password corrected in 
   await p.type('wrong');
   await p.click('#go');
   await waitAt(p, '/welcome');
-  await sleep(300);
-  assert.equal(await has(p, 'bwlite-save'), false);
+  await bar(p);
+  const w = await reviewSave(p);
+  await shows(w, 'Save the login for swap@step.example?');
+  assert.equal(Object.values(await storage(w, 'session')).find((v) => v?.kind === 'add').password, 'wrong');
+  await button(w, 'Not now');
+  await gone(w);
   await p.close();
 });
 

@@ -555,7 +555,7 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
     ['typed on after a click on Show, new', [], [send('carol', ''), send('', '12'), send('', '123456')], add('carol', '123456')],
     ['words typed on after a click on Show', [A], [send('alice', ''), send('', 'long'), send('', 'longer')], update('A', 'longer')],
     ['a new password typed twice after a failed one', [A], [send('alice', 'typo'), change('', 'x', 'x')], none],
-    ['the same password on its own again', [A], [send('alice', 'x'), send('', 'x')], none],
+    ['the same password on its own again', [A], [send('alice', ''), send('', 'x'), send('', 'x')], update('A', 'x')],
     ['the same PIN again', [], [send('carol', '9876'), send('carol', '9876')], add('carol', '9876')],
     // change-password forms
     ['old and new', [A, B], [change('', 'pw-a', 'x')], update('A', 'x')],
