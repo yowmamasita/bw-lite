@@ -1,6 +1,6 @@
 // The parts of COSE (RFC 9052) and CBOR (RFC 8949) that Bitwarden's V2 encryption uses, on the browser's own AES.
 // A V2 key is kept the way it is wrapped: a CBOR COSE key padded to more than 64 bytes. A V1 key is 64 plain bytes.
-const subtle = crypto.subtle, te = new TextEncoder(), td = new TextDecoder('utf-8', { fatal: true });
+const subtle = crypto.subtle, te = new TextEncoder(), td = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }); // ignore: leave it where it is
 const random = (n) => crypto.getRandomValues(new Uint8Array(n));
 const concat = (...parts) => { const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)); let o = 0; for (const p of parts) { out.set(p, o); o += p.length; } return out; };
 const same = (a, b) => a?.length === b?.length && a.every((x, i) => x === b[i]);

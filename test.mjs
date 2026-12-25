@@ -138,7 +138,11 @@ console.log('argon2id ok');
     [before.get('fields'), before.get('typeData').get('fido2Credentials'), before.get('typeData').get('httpAuthenticationEnabled')]);
   assert.deepEqual([sent.key, sent.name, sent.login, sent.encryptedByKeyId], [official.cipher.key, null, null, cose.keyId(key)]);
   assert.ok(!JSON.stringify(sent).includes('pw5'));
-  assert.notEqual(JSON.parse(sent.data).wrapped_cek, JSON.parse(official.cipher.data).wrapped_cek, 'a new key for every save');
+  const cek = async (c) => hex(await bw.decrypt(JSON.parse(c.data).wrapped_cek, await bw.decrypt(c.key, key)));
+  const first = await cek(sent);
+  await bw.saveCipher(s, key, login, { ...login, password: '\ufeffpw' });
+  assert.equal(new Set([first, await cek(sent), await cek(official.cipher)]).size, 3, 'a new key for every save');
+  assert.equal((await open([{ ...sent, id: 'b' }]))[0].password, '\ufeffpw', 'a byte order mark is part of it');
   // a new one, with a passkey
   const passkey = { ...login.passkeys[0], counter: '7', discoverable: 'false', creationDate: '2026-12-25T00:00:00.000Z' };
   await bw.saveCipher(s, key, null, { name: 'New', username: '', password: 'x', totp: '', notes: '', uris: [], passkey });
@@ -152,6 +156,7 @@ console.log('argon2id ok');
   const spki = nodeCrypto.createPublicKey({ key: Buffer.from(await bw.decrypt(official.privateKey, key)), format: 'der', type: 'pkcs8' });
   const wrapped = `4.${nodeCrypto.publicEncrypt({ key: spki, oaepHash: 'sha1' }, orgKey).toString('base64')}`;
   const field = async (id, organizationId, k) => ({ id, type: 1, revisionDate: '1', organizationId, name: await bw.encrypt(id, k), login: { password: await bw.encrypt('p', k), uris: [] } });
+  assert.equal((await open([{ ...await field('bom', null, orgKey), login: { password: await bw.encrypt('\ufeffpw', orgKey) } }], {}, orgKey))[0].password, '\ufeffpw', 'the same on V1');
   const mixed = [await field('org', 'o', orgKey), await field('old', null, key), await field('sealed for another', 'pq', orgKey), official.cipher];
   const warn = console.warn; console.warn = () => {};
   const list = await open(mixed, { privateKey: official.privateKey, organizations: [{ id: 'o', key: wrapped }, { id: 'pq', key: 'AAAA' }] });
@@ -176,7 +181,8 @@ console.log('argon2id ok');
   await assert.rejects(cose.openItem(bw.unb64(text.slice(2)), key), /Not a vault item/);
   await assert.rejects(bw.decrypt(text, orgKey), /upgraded in another app/);
   await assert.rejects(bw.encrypt(new Uint8Array(64), key), /Only text/);
-  assert.deepEqual(await open([{ ...official.cipher, data: official.cipher.data.replace('"format_version":1', '"format_version":2') }]), [], 'a newer form is left out');
+  for (const data of [official.cipher.data.replace('"format_version":1', '"format_version":2'), 'no JSON', undefined]) assert.deepEqual(await open([{ ...official.cipher, data }]), [], 'another form is left out');
+  assert.equal((await open([{ ...official.cipher, data: official.cipher.data.replace('format_version', 'format\\u005fversion') }])).length, 1);
   console.warn = warn;
 
   // a key from before an upgrade, or the other way round, writes nothing
@@ -1393,14 +1399,16 @@ v2: { // the same on V2 encryption, with the account the official web vault made
   assert.ok(v.userKey.length > 64);
   if (!(await bw.api(w, '/accounts/profile')).privateKey) { console.log('V2 encryption: this server does not have it'); break v2; } // Vaultwarden before 1.38
   const list = async () => { const y = await bw.api(w, '/sync'); return bw.decryptVault(y, v.userKey); };
-  for (const x of await list()) await bw.deleteCipher(w, x.id);
+  const clear = async () => { for (const x of await list()) if (['Sealed', 'Old'].includes(x.name)) await bw.deleteCipher(w, x.id); };
+  await clear();
   await bw.saveCipher(w, v.userKey, null, { name: 'Sealed', username: 'u', password: 'p1', notes: 'n', uris: ['https://example.com'], passkey: created.passkey });
-  let [i] = await list();
+  const mine = async () => (await list()).find((x) => x.name === 'Sealed');
+  let i = await mine();
   assert.ok(i.raw.data.includes('format_version') && !i.raw.login);
   const saved = await bw.saveCipher(w, v.userKey, i, { ...i, password: 'p2' });
   assert.equal((await bw.decryptVault({ profile: {}, ciphers: [saved] }, v.userKey))[0].password, 'p2', 'the answer has it too');
   await assert.rejects(bw.saveCipher(w, v.userKey, { ...i, raw: { ...i.raw, revisionDate: '2020-01-01T00:00:00.000000Z' } }, { ...i, password: 'clobber' }), /out of date/i);
-  [i] = await list();
+  i = await mine();
   const { creationDate, ...passkey } = created.passkey;
   assert.deepEqual([i.name, i.username, i.password, i.notes, i.uris, i.passkeys], ['Sealed', 'u', 'p2', 'n', ['https://example.com'], [{ ...passkey, userDisplayName: passkey.userDisplayName || '' }]]);
   // field by field, as one from before an upgrade
@@ -1408,7 +1416,7 @@ v2: { // the same on V2 encryption, with the account the official web vault made
   const old = (await list()).find((x) => x.name === 'Old');
   await bw.saveCipher(w, v.userKey, old, { ...old, password: 'o2' });
   assert.equal((await list()).find((x) => x.name === 'Old').password, 'o2');
-  for (const x of await list()) await bw.deleteCipher(w, x.id);
-  assert.equal((await list()).length, 0);
+  await clear();
+  assert.equal(await mine(), undefined);
   console.log('V2 encryption: log in, create, edit, passkey, older login ok');
 }

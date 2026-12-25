@@ -2,7 +2,7 @@
 import { argon2id } from './argon2.js';
 import * as cose from './cose.js';
 import { PUBLIC_SUFFIX_LIST } from './vendor/public_suffix_list.js';
-const subtle = crypto.subtle, te = new TextEncoder(), td = new TextDecoder();
+const subtle = crypto.subtle, te = new TextEncoder(), td = new TextDecoder('utf-8', { ignoreBOM: true }); // ignore: leave it where it is, it may be part of a password
 // Servers refuse V2 accounts to clients that say they are older than 2026.10.1. From 2026.11.1 on Bitwarden may send logins
 // with parts left out, which saveCipher would then save without them, so don't raise it to that before handling partialData.
 const CLIENT = { 'Device-Type': '2', 'Bitwarden-Client-Name': 'browser', 'Bitwarden-Client-Version': '2026.10.1' };
@@ -204,7 +204,7 @@ export async function api(s, path, method = 'GET', body) {
 
 // On V2 accounts all fields of a personal login are sealed in one piece, in `data`, and the ones beside it are empty. Older ones
 // and those of organizations stay as they were. cose.openItem gives the content as Maps, with everything this file doesn't know.
-const isSealed = (c) => typeof c.data === 'string' && c.data.includes('"format_version"');
+const isSealed = (c) => { try { return JSON.parse(c.data).format_version !== undefined; } catch { return false; } };
 async function openSealed(c, key) {
   const { format_version: version, wrapped_cek: cek, envelope } = JSON.parse(c.data);
   if (version !== 1) throw new Error('Made by a newer Bitwarden');
@@ -263,6 +263,7 @@ export async function decryptVault(sync, userKey, prev) {
       const key = c.key ? await decrypt(c.key, orgKeys[c.organizationId] || userKey) : orgKeys[c.organizationId] || userKey;
       const common = { id: c.id, rev: c.revisionDate, raw: c, key, reprompt: c.reprompt === 1 || undefined, viewPassword, edit };
       if (isSealed(c)) return { ...common, ...fromSealed(await openSealed(c, key)) };
+      if (!c.name && !c.login) throw new Error('Unknown kind of item'); // opened as an empty one, it could be saved as that
       const l = c.login || {};
       const [name, notes, username, password, totp, ...uris] = await Promise.all(
         [c.name, c.notes, l.username, l.password, l.totp, ...(l.uris || []).map((u) => u.uri)].map((x) => decStr(x, key)));
