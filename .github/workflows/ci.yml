@@ -35,9 +35,7 @@ jobs:
       - name: Offline and integration tests
         run: node test.mjs --integration
       - name: Build
-        run: ./pack.sh
-      - name: Lint for Firefox
-        run: npx --yes web-ext@10.8.0 lint --source-dir dist/firefox
+        run: ./pack.sh && node test.mjs --package
       - uses: actions/upload-artifact@v7
         with:
           name: dist

@@ -37,6 +37,7 @@ jobs:
       EXTENSION_ID: dfjjkaikjkemjhjnpmbimmlbbccngmjb
       PUBLISHER_ID: ${{ vars.CWS_PUBLISHER_ID }} # the Web Store publisher id; a repository variable only because its UUID shape trips secret scanning
     steps:
+      - uses: actions/checkout@v7 # for store.mjs
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -46,14 +47,11 @@ jobs:
         if: inputs.firefox
         run: |
           v=${TAG#v}
-          mkdir -p dist/firefox && unzip -qo "dist/bw-lite-$v-firefox.zip" -d dist/firefox
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body --jq .body | node -e '
             const fs = require("fs"), notes = fs.readFileSync(0, "utf8").split("\n").slice(1).join("\n").trim(); // first line is the title
             const approval_notes = "No build step: the source archive is the repository at this tag. Since 0.4.2 there is no third-party code: argon2.js is our own Argon2id: it assembles one small WebAssembly function from the commented opcodes in that file, checked against Node\u2019s native Argon2 in test.mjs. (Up to 0.4.1: vendor/argon2.umd.min.js from the hash-wasm 4.12.0 npm package, unmodified.) vendor/public_suffix_list.js is data, generated from the included vendor/public_suffix_list.dat by vendor/psl.sh. Tests: node test.mjs.";
             fs.writeFileSync("amo.json", JSON.stringify({ version: { release_notes: { "en-US": notes }, approval_notes } }));'
-          npx --yes web-ext@10.8.0 sign --channel listed --source-dir dist/firefox --artifacts-dir dist/signed \
-            --api-key "$AMO_JWT_ISSUER" --api-secret "$AMO_JWT_SECRET" --upload-source-code "dist/bw-lite-$v-source.zip" \
-            --amo-metadata amo.json --approval-timeout 0
+          node store.mjs firefox "dist/bw-lite-$v-firefox.zip" "dist/bw-lite-$v-source.zip" amo.json
       - name: Submit to the Chrome Web Store
         if: inputs.chrome
-        run: npx --yes chrome-webstore-upload-cli@4.0.2 --source "dist/bw-lite-${TAG#v}-chrome.zip" # no sub-command: upload, then publish
+        run: node store.mjs chrome "dist/bw-lite-${TAG#v}-chrome.zip" # uploads, then publishes

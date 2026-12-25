@@ -3,13 +3,43 @@
 //   node test.mjs --integration
 import assert from 'node:assert/strict';
 import nodeCrypto from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import vm from 'node:vm';
 import * as bw from './bw.js';
 import { argon2id, blake2b } from './argon2.js';
 import { mutateAccounts, withStateLock } from './coord.js';
 import { fillTab } from './autofill.js';
+import { chrome as submitChrome, firefox as submitFirefox } from './store.mjs';
 
+
+// --package: everything the built extensions refer to is in them (after ./pack.sh)
+if (process.argv.includes('--package')) {
+  for (const dir of ['dist/bw-lite', 'dist/firefox']) {
+    const m = JSON.parse(await readFile(`${dir}/manifest.json`, 'utf8')), seen = new Set();
+    const visit = async (path) => {
+      if (seen.has(path)) return;
+      seen.add(path);
+      await access(join(dir, path)).catch(() => assert.fail(`${dir} has no ${path}`));
+      if (!/\.(js|html)$/.test(path)) return;
+      const text = await readFile(join(dir, path), 'utf8');
+      const refs = path.endsWith('.html') ? text.matchAll(/(?:src|href)="([^"]+)"/g) : text.matchAll(/^(?:import|export)\b[^;]*?from '([^']+)'/gm);
+      for (const [, ref] of refs) {
+        assert.ok(!/^\w+:/.test(ref) && (path.endsWith('.html') || ref.startsWith('.')), `${path} loads ${ref}, which isn't ours`);
+        await visit(join(dirname(path), ref));
+      }
+    };
+    const b = m.background;
+    assert.deepEqual(b.service_worker ? [b.service_worker] : b.scripts, ['background.js']);
+    assert.equal('service_worker' in b, dir === 'dist/bw-lite', 'Firefox has no service worker');
+    for (const path of [m.action.default_popup, 'background.js', 'LICENSE', ...Object.values(m.icons), ...Object.values(m.action.default_icon),
+      ...m.content_scripts.flatMap((c) => c.js)]) await visit(path);
+    assert.ok(seen.has('argon2.js') && seen.has('popup.js'), 'imports are followed');
+  }
+  console.log('packages ok');
+  process.exit(0);
+}
 const SERVER = process.env.SERVER || 'http://localhost:8099';
 const PASSWORD = 'correct horse battery staple';
 
@@ -727,6 +757,59 @@ const inpageSource = await readFile('./inpage.js', 'utf8');
 assert.equal(inpageSource.includes('popup.html#save='), false, 'the page bar cannot frame the extension popup');
 assert.equal(inpageSource.includes('attachShadow({ mode: \'closed\' })'), true, 'the save token stays in a closed extension bar');
 assert.match(inpageSource, /addEventListener\('click', async \(e\) => \{[^}]*elementFromPoint/, 'a menu click fills only when it hit the visible menu');
+
+// store.mjs against fake store APIs
+{
+  const dir = await mkdtemp(join(tmpdir(), 'bwlite-')), zip = join(dir, 'x.zip'), source = join(dir, 's.zip'), realFetch = globalThis.fetch;
+  await writeFile(zip, 'ZIP'); await writeFile(source, 'SRC');
+  let calls, answers;
+  globalThis.fetch = async (url, o = {}) => {
+    calls.push({ url: String(url), method: o.method || 'GET', ...o });
+    const a = answers.shift();
+    return new Response(typeof a === 'number' ? 'nope' : JSON.stringify(a), { status: typeof a === 'number' ? a : 200 });
+  };
+  const start = (...a) => { calls = []; answers = a; };
+  const paths = () => calls.map((c) => `${c.method} ${c.url}`);
+  const amoEnv = { AMO_JWT_ISSUER: 'user:1', AMO_JWT_SECRET: 's3cret' }, meta = { version: { approval_notes: 'n' } };
+  const AMO = 'https://addons.mozilla.org/api/v5/addons/', ID = `${AMO}addon/bw-lite%40bensarmiento.com/`;
+  const ff = () => submitFirefox(zip, source, meta, amoEnv, 0);
+  start({ uuid: 'u1' }, { processed: false }, { processed: true, valid: true }, { version: { id: 7, edit_url: 'https://edit' } }, {});
+  assert.match(await ff(), /https:\/\/edit/);
+  assert.deepEqual(paths(), [`POST ${AMO}upload/`, `GET ${AMO}upload/u1/`, `GET ${AMO}upload/u1/`, `PUT ${ID}`, `PATCH ${ID}versions/7/`]);
+  assert.equal(calls[0].body.get('channel'), 'listed');
+  assert.equal(calls[0].body.get('upload').name, 'x.zip');
+  assert.equal(await calls[0].body.get('upload').text(), 'ZIP');
+  assert.deepEqual(JSON.parse(calls[3].body), { version: { approval_notes: 'n', upload: 'u1' } });
+  assert.equal(await calls[4].body.get('source').text(), 'SRC');
+  const [head, claims, signature] = calls[0].headers.Authorization.replace(/^JWT /, '').split('.');
+  assert.equal(signature, nodeCrypto.createHmac('sha256', 's3cret').update(`${head}.${claims}`).digest('base64url'));
+  const claim = JSON.parse(Buffer.from(claims, 'base64url'));
+  assert.ok(claim.iss === 'user:1' && claim.exp - claim.iat <= 300 && claim.jti);
+  start({ uuid: 'u1' }, { processed: true, valid: false, validation: { errors: 1 } });
+  await assert.rejects(ff(), /Validation failed/);
+  assert.equal(calls.length, 2, 'an invalid upload is never submitted');
+  start({ uuid: 'u1' }, { processed: true, valid: true }, 500);
+  await assert.rejects(ff(), /Submission failed \(500\)/);
+  assert.equal(calls.length, 3, 'a failed submission is not retried');
+
+  const cwsEnv = { CLIENT_ID: 'c', CLIENT_SECRET: 's', REFRESH_TOKEN: 'r', EXTENSION_ID: 'ext', PUBLISHER_ID: 'pub' };
+  const CWS = 'https://chromewebstore.googleapis.com', cr = () => submitChrome(zip, cwsEnv, 0);
+  start({ access_token: 't' }, { uploadState: 'IN_PROGRESS' }, { lastAsyncUploadState: 'IN_PROGRESS' }, { lastAsyncUploadState: 'SUCCEEDED' }, { state: 'PENDING_REVIEW' });
+  assert.match(await cr(), /PENDING_REVIEW/);
+  const status = `GET ${CWS}/v2/publishers/pub/items/ext:fetchStatus`;
+  assert.deepEqual(paths(), ['POST https://oauth2.googleapis.com/token', `POST ${CWS}/upload/v2/publishers/pub/items/ext:upload`, status, status, `POST ${CWS}/v2/publishers/pub/items/ext:publish`]);
+  assert.equal(String(calls[0].body), 'grant_type=refresh_token&client_id=c&client_secret=s&refresh_token=r');
+  assert.equal(String(calls[1].body), 'ZIP');
+  assert.equal(calls[4].headers.Authorization, 'Bearer t');
+  start({ access_token: 't' }, { uploadState: 'FAILED' });
+  await assert.rejects(cr(), /FAILED/);
+  assert.equal(calls.length, 2, 'a failed upload is never published');
+  start({ access_token: 't' }, { uploadState: 'SUCCEEDED' }, { state: 'REJECTED' });
+  await assert.rejects(cr(), /REJECTED/);
+  globalThis.fetch = realFetch;
+  await rm(dir, { recursive: true });
+  console.log('store submission checks ok');
+}
 
 if (!process.argv.includes('--integration')) process.exit(0);
 

@@ -18,5 +18,5 @@ rm dist/bw-lite/vendor/psl.sh dist/bw-lite/vendor/public_suffix_list.dat # psl.s
 cp -R dist/bw-lite dist/chrome && manifest 'delete m.key' dist/chrome/manifest.json
 (cd dist/chrome && zip -qrX "../bw-lite-$v-chrome.zip" .) && rm -rf dist/chrome
 cp -R dist/bw-lite dist/firefox && manifest 'delete m.key; m.background.scripts = [m.background.service_worker]; delete m.background.service_worker' dist/firefox/manifest.json
-(cd dist/firefox && zip -qrX "../bw-lite-$v-firefox.zip" .) # dist/firefox stays for web-ext lint
+(cd dist/firefox && zip -qrX "../bw-lite-$v-firefox.zip" .) # dist/firefox stays for test.mjs --package and for loading it as a temporary add-on
 ls -l dist
