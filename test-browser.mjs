@@ -789,24 +789,45 @@ test('an offer sees a login saved where its window could not', async () => {
     const { accounts } = await storage(any, 'local'), id = accounts.find((a) => a.email === work.email).id, all = await storage(any, 'session');
     const part = { [`${id}:key`]: all[`${id}:key`], [`${id}:list`]: all[`${id}:list`] };
     await any.eval((keys) => chrome.storage.session.remove(keys), Object.keys(part));
-    const x = await reviewSave(q);
-    await any.eval((v) => chrome.storage.session.set(v), part);
-    await addCipher(work, { name: 'By another window', username: 'unlocked', password: 'pw-two', uris: [new URL(url('new')).origin] });
+    // and a third vault, to change to after the question
+    const third = await addUser('third@site.example', 'x', { kdf: 0, kdfIterations: 5000 }), tokens = { access: jwt(third.email), refresh: jwt(third.email), expires: Date.now() + 36e5 };
+    await any.eval(async (a, key) => {
+      await chrome.storage.local.set({ accounts: [...(await chrome.storage.local.get('accounts')).accounts, a] });
+      await chrome.storage.session.set({ [`${a.id}:key`]: key, [`${a.id}:list`]: '[]' });
+    }, { id: 'third', server: VAULT, email: third.email, label: 'Third', kdf: third.kdf, protectedKey: third.protectedKey, tokens, lastSync: Date.now() }, bw.b64(third.key));
+    try {
+      const x = await reviewSave(q);
+      await any.eval((v) => chrome.storage.session.set(v), part);
+      await addCipher(work, { name: 'By another window', username: 'unlocked', password: 'pw-two', uris: [new URL(url('new')).origin] });
+      await reload(any);
+      await button(any, 'sync');
+      await until('it in the list', async () => (await cached(any)).some((i) => i.username === 'unlocked'));
+      // it says so, whatever that vault's server does, and adds it only when asked again
+      const choose = (to) => x.eval((v) => (document.querySelector('select').value = v), to), target = accounts.find((a) => a.id !== id).id;
+      await choose(target);
+      let syncs = 0;
+      server.delay = (path) => path === '/api/sync' && syncs++ > 0 && new Promise(() => {}); // only the vault it goes to is asked
+      await button(x, 'Save');
+      await shows(x, 'Already saved in');
+      assert.equal(await made('unlocked'), 1);
+      assert.equal(syncs, 1, target);
+      server.delay = null;
+      await choose('third'); // the answer was about another vault
+      await button(x, 'Save');
+      await shows(x, 'to add it to Third too');
+      assert.equal(third.ciphers.size, 0);
+      await button(x, 'Save');
+      await gone(x);
+      assert.deepEqual([await made('unlocked'), third.ciphers.size], [1, 1]);
+    } finally {
+      server.delay = null;
+      await any.eval(async () => {
+        const { local, session } = chrome.storage, mine = async (area) => Object.keys(await area.get(null)).filter((k) => k.startsWith('third:'));
+        await local.set({ accounts: (await local.get('accounts')).accounts.filter((a) => a.id !== 'third') });
+        await session.remove(await mine(session)), await local.remove(await mine(local));
+      });
+    }
     await reload(any);
-    await button(any, 'sync');
-    await until('it in the list', async () => (await cached(any)).some((i) => i.username === 'unlocked'));
-    // it says so, whatever that vault's server does, and adds it only when asked again
-    const target = await x.eval((id) => { const s = document.querySelector('select'); if (s) s.value = [...s.options].find((o) => o.value !== id).value; return s?.value; }, id);
-    let syncs = 0;
-    server.delay = (path) => path === '/api/sync' && syncs++ > 0 && new Promise(() => {}); // only the vault it goes to is asked
-    await button(x, 'Save');
-    await shows(x, 'Already saved in');
-    assert.equal(await made('unlocked'), 1);
-    assert.equal(syncs, 1, target);
-    server.delay = null;
-    await button(x, 'Save');
-    await gone(x);
-    assert.equal(await made('unlocked'), 2);
     for (const u of [work, ben]) for (const i of await decrypted(u)) if (['unlocked', 'unstored'].includes(i.username)) u.ciphers.delete(i.id);
     await button(any, 'sync');
     await until('them gone', async () => !(await cached(any)).some((i) => ['unlocked', 'unstored'].includes(i.username)));

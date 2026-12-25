@@ -198,21 +198,21 @@ console.log('argon2id ok');
   { // V1: the key changes between the check and the save
     const v1 = crypto.getRandomValues(new Uint8Array(64)), fetchNow = globalThis.fetch;
     const [mine, others] = [await bw.encrypt('p', v1), await bw.encrypt('p', orgKey)];
-    for (const [after, fails] of [[mine, false], [others, true], [null, false]]) {
+    for (const [after, fails] of [[mine, false], [others, /changed during the save/], [null, /^Error: Saved, but the server did not answer/]]) {
       let posted = false;
       globalThis.fetch = async (_u, o) => {
         if (o.method === 'POST') posted = true;
-        else if (posted && !after) throw new TypeError('offline'); // the save counts all the same
+        else if (posted && !after) throw new TypeError('offline'); // it is saved, and says so
         return { ok: true, text: async () => JSON.stringify(o.method === 'POST' ? { id: 'n' } : { privateKey: posted ? after : mine }) };
       };
       const saving = bw.saveCipher(s, v1, null, { name: 'x', uris: [] });
-      await (fails ? assert.rejects(saving, /changed during the save/) : saving);
+      await (fails ? assert.rejects(saving, fails) : saving);
     }
-    // no answer to the second look: saved, and soon. A login of an organization isn't under this key, so there is none.
+    // no answer to the second look: a site waiting for its passkey gets it soon. A login of an organization isn't under this key, so there is none.
     let looks = 0;
     globalThis.fetch = async (_u, o) => (o.method === 'POST' || o.method === 'PUT' || !looks++ ? { ok: true, text: async () => JSON.stringify(o.method === 'GET' ? { privateKey: mine } : { id: 'n' }) } : new Promise(() => {}));
     const began = Date.now();
-    assert.equal((await bw.saveCipher(s, v1, null, { name: 'x', uris: [] })).id, 'n');
+    assert.equal((await bw.saveCipher(s, v1, null, { name: 'x', uris: [], passkey })).id, 'n');
     assert.ok(Date.now() - began < 5000);
     looks = 0;
     await bw.saveCipher(s, v1, { id: 'o', key: orgKey, uris: [], raw: { id: 'o', organizationId: 'o', login: {} } }, { name: 'x', uris: [] });
