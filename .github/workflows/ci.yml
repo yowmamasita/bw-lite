@@ -42,6 +42,7 @@ jobs:
           FIREFOX=$(which firefox)
           export CHROME FIREFOX
           node test-browser.mjs
+          V2=1 node test-browser.mjs
       - uses: actions/upload-artifact@v7
         with:
           name: dist
