@@ -684,6 +684,15 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
     await moved();
     chrome.tabs.get = get;
     assert.deepEqual(offers().map((o) => o.password), ['relayed']);
+    // or it is there when the submission is stored, and the way home has begun when the offer's turn comes
+    await fresh([A]);
+    let asked = 0;
+    chrome.tabs.get = async () => ({ id: 13, url: 'https://relay.example/', status: asked++ ? 'loading' : 'complete' });
+    await sendRuntime({ bwliteSubmit: { ...send('alice', 'relayed'), href: 'https://two.example/login' } }, { ...tab, url: 'https://two.example/login' });
+    await new Promise((r) => setTimeout(r, 20));
+    chrome.tabs.get = get;
+    await moved();
+    assert.deepEqual(offers().map((o) => o.password), ['relayed']);
   }
   // the page left with its bar: a redirect keeps the offer for the next page, a closed tab must not leave its password behind
   for (const open of [true, false]) {

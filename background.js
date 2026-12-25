@@ -222,7 +222,7 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
   const from = frameId === 0 ? href : tabUrl; // where the tab was; a frame knows only its own address
   const tab = typeof from === 'string' && await chrome.tabs.get(tabId).catch(() => null);
   // after what this tab has sent since: that this was only a click on Show, or a newer password
-  if (tab?.status === 'complete' && tab.url && tab.url !== from) submitting = submitting.catch(() => {}).then(() => offerSave(tabId, tab)).catch(() => {});
+  if (tab?.status === 'complete' && tab.url && tab.url !== from) submitting = submitting.catch(() => {}).then(() => offerNow(tabId, tab)).catch(() => {});
 }
 chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   if (info.url || info.status === 'complete') badge(tabId, tab.url);
@@ -230,11 +230,14 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   if (!(info.status === 'complete' || (info.url && tab.status === 'complete'))) return;
   await (submitting = submitting.catch(() => {}).then(async () => { // in turn: a submission must not change what this reads
     await forgetOffer(tabId, (key, offer) => offer.expires <= Date.now()); // left behind by a page that is gone
-    // where the tab is by now: another page may have been passed on the way, on another site too
-    const now = await chrome.tabs.get(tabId).catch(() => null);
-    if (now?.status !== 'loading') await offerSave(tabId, now?.url ? now : tab);
+    await offerNow(tabId, tab);
   }));
 });
+// Where the tab is by now: another page may have been passed on the way, on another site too.
+async function offerNow(tabId, tab) {
+  const now = await chrome.tabs.get(tabId).catch(() => null);
+  if (now?.status !== 'loading') await offerSave(tabId, now?.url ? now : tab);
+}
 async function offerSave(tabId, tab) {
   const name = `pending:${tabId}`;
   const p = await withStateLock(async () => {

@@ -192,6 +192,7 @@ const PAGES = {
   '/forgot': `<form method=post action=/welcome><input id=user name=username><input id=pw type=password name=password><button type=button id=show onclick="pw.type=pw.type==='text'?'password':'text'">Show</button><a id=forgot href=/plain>Forgot password?</a><button id=go>Sign in</button></form>`,
   '/forgotswap': `<form method=post action=/welcome><input id=user name=username><input id=pw type=password name=password><button type=button id=show onclick="const n=pw.cloneNode();n.type=pw.type==='text'?'password':'text';n.value=pw.value;pw.replaceWith(n)">Show</button><a id=forgot href=/plain>Forgot password?</a><button id=go>Sign in</button></form>`,
   '/redraw': `<div id=app><input id=user name=username><input id=pw type=password name=password><button type=button id=go onclick="const n=pw.cloneNode();n.value=pw.value;n.disabled=true;pw.replaceWith(n);setTimeout(()=>location.assign('/welcome'),100)">Sign in</button></div>`,
+  '/hides': `<div id=app><input id=user name=username><input id=pw type=password name=password><button type=button id=go onclick="pw.type='hidden';setTimeout(()=>location.assign('/welcome'),100)">Sign in</button></div>`,
   '/shownrename': `<input id=user name=username><input id=secret name=password type=password><button id=show onclick="secret.type='text'">Show</button><button id=go onclick="secret.name='code';secret.value='';this.id='verify'">Next</button>`,
   '/saveout': `<form method=post action=/welcome><input id=old type=password name=current_password><input id=pw type=password name=new_password minlength=8 required><button id=go>Save</button><button type=button id=out onclick="this.form.submit()">Save and sign out</button></form>`,
   '/step2help': `<form method=post action=/welcome><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><a id=help href=/plain target=_blank>Need help?</a><button id=go>Sign in</button></form>`,
@@ -1431,8 +1432,8 @@ for (const page of ['/forgot', '/forgotswap']) for (const clicks of [1, 2]) test
   await s.close();
 });
 
-test('a sign-in button that redraws the password field is a submission', async () => {
-  const p = await visit(url('step', '/redraw'));
+for (const page of ['/redraw', '/hides']) test(`a sign-in button that redraws or hides the password field is a submission: ${page}`, async () => {
+  const p = await visit(url('step', page));
   await submitLogin(p, 'redrawn', 'pw-redrawn');
   await waitAt(p, '/welcome');
   await bar(p);

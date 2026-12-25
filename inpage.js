@@ -192,7 +192,7 @@ if (!globalThis.bwliteFill) {
     look = () => {
       look = null;
       const inputs = [...document.querySelectorAll('input')];
-      if (!was.some(([i, type, v]) => (i.isConnected ? i.type !== type && i.value === v : inputs.some((x) => x.value === v && x.type !== type)))) return; // the same type again is a page redrawing itself
+      if (!was.some(([i, type, v]) => (i.isConnected ? [i] : inputs).some((x) => x.value === v && x.type !== type && ['text', 'password'].includes(x.type)))) return; // the same type again is a page redrawing itself
       last = ''; // the same again is the submission
       chrome.runtime.sendMessage({ bwliteSubmit: { username: '', password: '', onlyShown: true } }).catch(() => {});
     };
