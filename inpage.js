@@ -121,7 +121,8 @@ if (!globalThis.bwliteFill) {
     if (!unsure) for (const i of pws) submitted.set(i, i.value);
     const username = user?.value.trim() || '';
     // no password yet: the username step of a two-step login, remembered for the password step
-    if (pws.length || username) chrome.runtime.sendMessage({ bwliteSubmit: { username, password: pws.at(-1)?.value || '', href: location.href, guess, unsure } }).catch(() => {});
+    if (pws.length || username) chrome.runtime.sendMessage({ bwliteSubmit: { username, password: pws.at(-1)?.value || '', href: location.href, guess, unsure,
+      old: pws.length > 1 ? pws[0].value : undefined } }).catch(() => {});
   }
   document.addEventListener('submit', capture, true);
   document.addEventListener('keydown', (e) => e.key === 'Enter' && e.target instanceof HTMLInputElement && capture(), true);

@@ -751,6 +751,20 @@ test('a second PIN with the password shown closes the first one\'s offer', async
   await p.close(); await s.close();
 });
 
+test('a change-password form updates the login its old password belongs to', async () => {
+  const p = await visit(url('multi', '/change'));
+  for (const [id, v] of [['#old', 'pw-m1'], ['#pw', 'pw-fresh'], ['#again', 'pw-fresh']]) { await p.click(id); await p.type(v); }
+  await p.press('Escape');
+  await p.click('#go');
+  await waitAt(p, '/welcome');
+  await bar(p);
+  const w = await reviewSave(p);
+  await shows(w, 'Update the password for m1?');
+  await button(w, 'Not now');
+  await gone(w);
+  await p.close();
+});
+
 test('a retry that asks only for the password is not taken for another login', async () => {
   await addCipher(ben, { name: 'Sole', username: 'alice@sole', password: 'pw-sole', uris: ['https://sole.example'] });
   const s = await popupTab();

@@ -431,7 +431,7 @@ for (const k of sessionStore.data.keys()) if (k.startsWith('pk:')) sessionStore.
 const before = sentTabs.length;
 await sendRuntime({ bwliteSubmit: { username: 'alice', password: '' } }, { tab: { id: 7 }, url: 'https://one.example/login' });
 await sessionStore.set({ 'b:list': JSON.stringify([{ id: 'b1', name: 'B', username: 'bob', password: 'old', uris: ['https://two.example'] }]) });
-await sendRuntime({ bwliteSubmit: { username: '', password: 'secret' } }, { tab: { id: 7 }, url: 'https://two.example/login' });
+await sendRuntime({ bwliteSubmit: { username: '', password: 'secret', old: 'old' } }, { tab: { id: 7 }, url: 'https://two.example/login' });
 await tabUpdates[0](7, { status: 'complete' }, { id: 7, url: 'https://two.example/home', status: 'complete' });
 assert.ok(sentTabs.length > before, 'the current-origin login can create a save offer');
 { // a failed login, then another account by its number
@@ -517,7 +517,7 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
   await localStore.set({ accounts: [{ id: 'm', label: 'M' }] });
   await sessionStore.clear();
   await sessionStore.set({ 'm:key': testSessionKey, 'm:list': JSON.stringify([{ id: 'm1', name: 'M', username: 'alice', password: 'real-pw', uris: ['https://two.example'] }]) });
-  const send = (username, password) => sendRuntime({ bwliteSubmit: { username, password } }, { tab: { id: 13 }, frameId: 0, url: 'https://two.example/login' });
+  const send = (username, password, old) => sendRuntime({ bwliteSubmit: { username, password, old } }, { tab: { id: 13 }, frameId: 0, url: 'https://two.example/login' });
   const pending = () => sessionStore.data.get('pending:13')?.offer;
   const offers = () => [...sessionStore.data].filter(([k]) => k.startsWith('save:')).map(([, r]) => r.password);
   const moved = () => tabUpdates[0](13, { status: 'complete' }, { id: 13, url: 'https://two.example/next', status: 'complete' });
@@ -528,7 +528,18 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
   assert.equal(pending(), undefined, 'also with the username still there');
   await send('alice', 'changed-pw');
   await send('', '123456');
-  assert.equal(pending().password, 'changed-pw', 'a code after a new password keeps its offer');
+  assert.equal(pending(), undefined, 'digits after another password: a code or a PIN, so nothing is offered');
+  await sessionStore.remove('pending:13');
+  await send('', 'bobs-pw');
+  assert.equal(pending(), undefined, 'a password without a username is not given to the only login saved');
+  await send('', 'new-pw', 'real-pw');
+  assert.deepEqual([pending().id, pending().password], ['m1', 'new-pw'], 'unless its old password is there, too');
+  await send('newcomer', 'first-pw');
+  await moved();
+  await send('newcomer', '123456');
+  assert.equal(pending(), undefined, 'a code after a new login was offered');
+  await sessionStore.remove('pending:13');
+  await send('alice', 'changed-pw');
   await moved();
   assert.deepEqual(offers(), ['changed-pw']);
   await send('', 'bobs-pw');
@@ -540,6 +551,13 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
   await sessionStore.set({ [name]: { ...sessionStore.data.get(name), opened: true } });
   await send('alice', 'right');
   assert.deepEqual(offers(), [], 'a second try closes the window reviewing the first');
+  await moved();
+  await send('alicia', 'right');
+  assert.deepEqual(offers(), [], 'also when only the username was wrong');
+  await send('alice', 'wrong-pw');
+  await send('alice', 'real-pw');
+  assert.equal(pending(), undefined, 'the saved password ends it');
+  await send('alice', 'right');
   await moved();
   assert.deepEqual(offers(), ['right']);
 }
