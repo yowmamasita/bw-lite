@@ -129,6 +129,7 @@ const FILL = [
   // new passwords
   ['registration, not marked', `<input id=f1 type=email name=email><input id=pw type=password name=password><input id=again type=password name=password_confirm>`, [], '#f1', { f1: '', pw: '', again: '' }],
   ['reset, not marked', `<input id=pw type=password name=new_password1><input id=f2 type=password name=new_password2>`, [], '#pw', { pw: '', f2: '' }],
+  ['change, one id for all', `<input id=new-password-current type=password name=current_password autocomplete=current-password><input id=pw type=password name=new_password autocomplete=new-password>`, [], '#new-password-current', { 'new-password-current': 'P', pw: '' }],
   ['change', `<input id=old type=password name=old><input id=pw type=password name=new autocomplete=new-password><input id=again type=password name=again autocomplete=new-password>`, [], '#old', { old: 'P', pw: '', again: '' }],
   ['registration', `<input id=f1 type=email name=email><input id=pw type=password name=password autocomplete=new-password><input id=again type=password name=confirm>`, [], '#f1', { f1: '', pw: '', again: '' }],
   ['reset', `<input id=pw type=password name=new_password autocomplete=new-password>`, [], '#pw', { pw: '' }],
@@ -180,6 +181,10 @@ const PAGES = {
   '/showold': `<form method=post action=/welcome><input id=user name=username><input id=old type=password name=current><button type=button id=show onclick="const n=old.cloneNode();n.type='text';n.value=old.value;old.replaceWith(n)">Show</button><input id=pw type=password name=password><button id=go>Change</button></form>`,
   '/forgot': `<form method=post action=/welcome><input id=user name=username><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><a id=forgot href=/plain>Forgot password?</a><button id=go>Sign in</button></form>`,
   '/labelpw': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.value='';pw.type='text';this.id='verify'">Next</button>`,
+  '/step2dialog': `<form method=post action=/welcome><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><a id=help href=/plain onclick="event.preventDefault()">Need help?</a><button id=go>Sign in</button></form>`,
+  '/mfaemail': `<form method=post action=/welcome><input id=mail type=email name="mfa[user_email]"><input id=pw type=password name="mfa[password]"><button id=go>Sign in</button></form>`,
+  '/shownrename': `<input id=user name=username><input id=secret name=password type=password><button id=show onclick="secret.type='text'">Show</button><button id=go onclick="secret.name='code';secret.value='';this.id='verify'">Next</button>`,
+  '/saveout': `<form method=post action=/welcome><input id=old type=password name=current_password><input id=pw type=password name=new_password minlength=8 required><button id=go>Save</button><button type=button id=out onclick="this.form.submit()">Save and sign out</button></form>`,
   '/step2help': `<form method=post action=/welcome><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><a id=help href=/plain target=_blank>Need help?</a><button id=go>Sign in</button></form>`,
   '/changecancel': `<form method=post action=/welcome><input id=old type=password name=current_password><input id=pw type=password name=new_password><input id=again type=password name=confirm_password><button id=go>Save</button><button type=button id=cancel onclick="location.assign('/plain')">Cancel</button></form>`,
   '/newsletter': `<form><input id=news type=email name=newsletter></form><div><input id=phone type=tel name=phone><input id=pw type=password name=password><button id=go onclick="history.pushState(0,'','/home')">Sign in</button></div>`,
@@ -621,9 +626,6 @@ test('shortcut fills the top login, but never a re-prompt one, and survives a st
   p = await shortcut('site');
   await sleep(500);
   assert.equal(await value(p, '#pw'), ''); // not the next login's
-  await p.close();
-  p = await shortcut('site', '/step1'); // no password asked for: its username can go in
-  await until('the username', async () => (await value(p, '#user')) === 'ben');
   await p.close();
   // the only one there is, but the browser filled another login: not its username beside that password
   await s.eval(async (k) => {
@@ -1269,13 +1271,13 @@ for (const page of ['/label', '/labelpw']) test(`a password field filled from th
   await p.close(); await s.close();
 });
 
-test('a help page in another tab does not lose the offer of a two-step login', async () => {
+for (const page of ['/step2help', '/step2dialog']) test(`help does not lose the offer of a two-step login: ${page}`, async () => {
   const p = await visit(url('step', '/step1'));
   await p.click('#user'); await p.type('helped@step.example');
   await p.click('#go');
   await waitAt(p, '/step2');
-  await p.eval(() => { location.href = '/step2help'; });
-  await waitAt(p, '/step2help');
+  await p.eval((to) => { location.href = to; }, page);
+  await waitAt(p, page);
   await p.click('#pw'); await p.type('pw-helped');
   await p.press('Escape');
   await p.click('#show');
@@ -1289,6 +1291,55 @@ test('a help page in another tab does not lose the offer of a two-step login', a
   await button(w, 'Not now');
   await gone(w);
   await p.close();
+});
+
+test('an email on the password step replaces the one before it, whatever the form is called', async () => {
+  const p = await visit(url('step', '/step1'));
+  await p.click('#user'); await p.type('alice@step.example');
+  await p.click('#go');
+  await waitAt(p, '/step2');
+  await p.eval(() => { location.href = '/mfaemail'; });
+  await waitAt(p, '/mfaemail');
+  await p.click('#mail'); await p.type('bob@step.example');
+  await p.click('#pw'); await p.type('pw-bob');
+  await p.press('Escape');
+  await p.click('#go');
+  await waitAt(p, '/welcome');
+  await bar(p);
+  const w = await reviewSave(p);
+  await shows(w, 'Save the login for bob@step.example?');
+  await button(w, 'Not now');
+  await gone(w);
+  await p.close();
+});
+
+test('a shown password field that is renamed for the next step is no password any more', async () => {
+  const s = await popupTab(), p = await visit(url('step', '/shownrename'));
+  await p.click('#user'); await p.type('renamed');
+  await p.click('#secret'); await p.type('pw-real');
+  await p.press('Escape');
+  await p.click('#show');
+  await p.click('#go');
+  await p.click('#secret'); await p.type('ABCD-EFGH');
+  await p.click('#verify');
+  await sleep(200);
+  assert.ok(!JSON.stringify(await storage(s, 'session')).includes('ABCD-EFGH'));
+  await p.close(); await s.close();
+});
+
+test('a new password that the form refused is not offered', async () => {
+  const s = await popupTab(), p = await visit(url('multi', '/saveout'));
+  await p.click('#old'); await p.type('pw-m1');
+  await p.click('#pw'); await p.type('short');
+  await p.press('Escape');
+  await p.click('#go');
+  await p.click('#pw'); await p.type('-but-longer');
+  await p.click('#out');
+  await waitAt(p, '/welcome');
+  await sleep(300);
+  assert.equal(await has(p, 'bwlite-save'), false);
+  assert.ok(!JSON.stringify(await storage(s, 'session')).includes('"short"'));
+  await p.close(); await s.close();
 });
 
 test('Cancel on a filled-in password change offers nothing, Save does', async () => {
@@ -2373,21 +2424,18 @@ test('passkey: a window opened on a stale vault shows what the sync brings', asy
   await w.press('Enter');
   assert.ok((await answer(p)).real);
   await gone(w);
-  // two that look the same, and the sync removes the one in focus: the other one must not get the focus
-  const twin = await addCipher(ben, { name: 'Late', username: 'late', uris: ['https://hidden.example'] }), [cred] = ben.ciphers.get(id).login.fido2Credentials;
-  ben.ciphers.get(twin).login.fido2Credentials = [{ ...cred, credentialId: await bw.encrypt(crypto.randomUUID(), ben.key) }];
-  await reload(s);
-  await button(s, 'sync');
-  await until('the twin', async () => JSON.stringify(await storage(s, 'session')).includes(twin));
+  // the sync brings another passkey in its place that looks the same: the focus must not go to that one
+  const c = ben.ciphers.get(id), [cred] = c.login.fido2Credentials;
+  c.login.fido2Credentials = [{ ...cred, credentialId: await bw.encrypt(crypto.randomUUID(), ben.key) }];
+  c.revisionDate = revision();
   await s.eval(async () => { const { accounts } = await chrome.storage.local.get('accounts'); await chrome.storage.local.set({ accounts: accounts.map((a) => ({ ...a, lastSync: 1 })) }); });
   const last = new Promise((r) => (release = r));
   server.delay = (path) => path === '/api/sync' && last;
-  ben.ciphers.delete(twin);
   w = await nextWindow('#pk=', () => start(p, GET));
-  await until('both', () => w.eval(() => [...document.querySelectorAll('button')].filter((x) => x.textContent === 'Use').length === 2));
+  await shows(w, 'Passkeys for hidden.example');
   await w.eval(() => { const x = [...document.querySelectorAll('button')].find((y) => y.textContent === 'Use'); x.focus(); window.before = x; });
   release();
-  await until('one to be left', () => w.eval(() => [...document.querySelectorAll('button')].filter((x) => x.textContent === 'Use').length === 1));
+  await until('the other one', () => w.eval(() => { const x = [...document.querySelectorAll('button')].find((y) => y.textContent === 'Use'); return x && x !== window.before; }));
   server.delay = null;
   assert.notEqual(await w.eval(() => document.activeElement.textContent), 'Use');
   await button(w, 'Cancel');

@@ -142,12 +142,11 @@ chrome.commands.onCommand.addListener(async (command, tab) => {
   const items = forSite(v, tab.url).filter((i) => !i.reprompt); // re-prompt logins need the master password, in the popup
   if (!items.length) return chrome.action.openPopup().catch(() => {}); // locked or nothing saved: show why
   const [item] = items;
-  // it only holds a passkey: where a password is asked for it may be another login's, so ask in the popup
-  const nameOnly = !item.password && item.passkeys && items.length > 1;
+  // it only holds a passkey: the next login may be someone else's, so ask in the popup
+  if (!item.password && item.passkeys && items.length > 1) return chrome.action.openPopup().catch(() => {});
   const open = await stillOpen(item);
   const code = item.totp ? (await bw.totp(item.totp).catch(() => null))?.code || null : null;
-  if (await fillTab(tab.id, nameOnly ? { ...item, password: null } : item, v.equiv.get(item.a), code, open)) await markUsed(item);
-  else if (nameOnly) chrome.action.openPopup().catch(() => {});
+  if (await fillTab(tab.id, item, v.equiv.get(item.a), code, open)) await markUsed(item);
 });
 
 // --- save offers: remembered per tab when a login is submitted, offered once the page has moved on -----------

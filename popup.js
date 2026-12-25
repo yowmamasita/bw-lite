@@ -373,12 +373,10 @@ function refreshView() {
   }
   if (!pk || pkBusy || !document.getElementById('passkeys')) return false;
   const target = document.getElementById('target')?.value;
-  // the focused button again, by what its row says; not where two say the same
-  const says = (e) => `${e.closest('.row')?.textContent}\n${e.textContent}`, focused = document.activeElement?.closest('button'), was = focused && says(focused);
-  const same = () => (was ? [...app.querySelectorAll('button')].filter((e) => says(e) === was) : []), one = same().length === 1;
+  const focused = document.activeElement?.closest('button'), key = (b) => b.value || b.textContent; // value: its passkey or login
   passkeyView();
   if (target) document.getElementById('target').value = target;
-  if (one && same().length === 1) same()[0].focus();
+  if (focused) [...app.querySelectorAll('button')].find((b) => key(b) === key(focused))?.focus();
   return true;
 }
 
@@ -928,8 +926,8 @@ function passkeyView() {
   const pkRow = (text, sub, btn) => h('div', { className: 'row' },
     h('div', { className: 'info' }, h('b', { title: text }, text), sub && h('small', {}, sub)), h('div', { className: 'actions' }, btn));
   // one answer per request: while it is made nothing else here can be clicked
-  const action = (text, primary, fn) => {
-    const b = h('button', { type: 'button', className: primary ? 'primary' : '', onclick: () => {
+  const action = (text, primary, fn, value) => {
+    const b = h('button', { type: 'button', value, className: primary ? 'primary' : '', onclick: () => {
       const all = [...app.querySelectorAll('button')];
       for (const x of all) x.disabled = true;
       pkBusy = true;
@@ -955,13 +953,13 @@ function passkeyView() {
   if (kind === 'get') {
     const allow = ids(o.allowCredentials);
     // a non-empty allow list stays a restriction even when all its entries are of an unknown type
-    const rows = mine.filter((m) => !o.allowCredentials?.length || allow.has(m.id)).map(({ i, p }) =>
+    const rows = mine.filter((m) => !o.allowCredentials?.length || allow.has(m.id)).map(({ i, p, id }) =>
       pkRow(p.userName || i.username || '(no username)', `${i.name}${multi ? ` · ${acct(i.a)?.label}` : ''}`,
         action('Use', true, async () => (i.reprompt ? repromptView(i, async (now) => {
           const current = now.passkeys?.find((x) => x.credentialId === p.credentialId);
           if (!current) throw new Error('This passkey was changed or deleted meanwhile');
           return sign(now, current);
-        }) : sign(i, p)))));
+        }) : sign(i, p)), id)));
     async function sign(i, p) {
       const result = await bw.passkeyGet(p, o, origin);
       if (!await authorized(i.a)) return answer(CANCEL);
@@ -989,7 +987,7 @@ function passkeyView() {
   // existing logins for the site that have no passkey yet
   const rows = vault.filter((i) => bw.matches(i, pageUrl, equiv.get(i.a)) && !i.passkeys && i.edit !== false).map((i) =>
     pkRow(i.username || '(no username)', `${i.name}${multi ? ` · ${acct(i.a)?.label}` : ''}`,
-      action('Save here', false, async () => save(acct(i.a), await loadItem(i)))));
+      action('Save here', false, async () => save(acct(i.a), await loadItem(i)), `${i.a}:${i.id}`)));
   const target = multi && h('select', { id: 'target' }, unlocked().map((a) => h('option', { value: a.id }, a.label)));
   const create = h('div', { className: 'inline' }, target,
     action('Save as new login', true, () => save(target ? acct(target.value) : unlocked()[0])));
