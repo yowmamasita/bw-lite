@@ -49,7 +49,7 @@ async function build() {
           if (!latest?.persistKey || latest.persistKey !== a.persistKey || stateVersion !== version) return null;
           const current = await session.get([`${a.id}:key`, `${a.id}:list`]);
           if (validSessionKey(current[`${a.id}:key`]) && current[`${a.id}:list`]) return current[`${a.id}:list`];
-          const { [`${a.id}:index4`]: index } = await local.get(`${a.id}:index4`);
+          const { [`${a.id}:index5`]: index } = await local.get(`${a.id}:index5`);
           if (!index) return null;
           const persistKey = bw.unb64(latest.persistKey);
           if (!bw.isKey(persistKey)) throw new Error('bad persisted vault key');

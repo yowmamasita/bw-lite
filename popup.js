@@ -9,7 +9,7 @@ const collator = new Intl.Collator();
 
 // accounts: ordered list (the order is the autofill priority) of
 //   { id, server, email, label, kdf, protectedKey, tokens, lastSync, persistKey? }
-// Per account in local storage: `${id}:index4` (encrypted list; entries carry passkeys, match types, note flag), `${id}:ids`,
+// Per account in local storage: `${id}:index5` (encrypted list; entries carry passkeys, match types, note flag), `${id}:ids`,
 // `${id}:profile`, `${id}:eq` (equivalent domain groups), `${id}:c:${cipherId}` (raw).
 // Per account in session storage: `${id}:key` and `${id}:list` (decrypted list, so an open is a read + JSON.parse).
 let st, accounts = [], keys = Object.create(null), lists = Object.create(null), vault = [], equiv = new Map(), tab, host, pageUrl, query = '', wide = false;
@@ -247,7 +247,7 @@ async function setKey(a, key, from) {
     if (had && had !== k) { // logged in again after a change of keys elsewhere: the old list must not pass for the new key's
       delete lists[a.id];
       await session.remove(`${a.id}:list`);
-      await local.remove([`${a.id}:index4`, `${a.id}:profile`]);
+      await local.remove([`${a.id}:index5`, `${a.id}:profile`]);
     }
     await session.set({ [`${current.id}:key`]: k });
   });
@@ -261,7 +261,7 @@ async function setList(a, items, persist = true) {
   const list = JSON.stringify(items);
   await Promise.all([
     session.set({ [`${a.id}:list`]: list }),
-    persist && local.set({ [`${a.id}:index4`]: await bw.encrypt(list, keys[a.id]) }),
+    persist && local.set({ [`${a.id}:index5`]: await bw.encrypt(list, keys[a.id]) }),
   ]);
 }
 
@@ -291,9 +291,9 @@ async function loadAccount(a, s) {
   } else if (s[`${a.id}:list`]) {
     await session.remove([`${a.id}:list`, `${a.id}:key`]);
   }
-  const { [`${a.id}:index4`]: index } = await local.get(`${a.id}:index4`);
+  const { [`${a.id}:index5`]: index } = await local.get(`${a.id}:index5`);
   if (!index) {
-    await local.remove([`${a.id}:index`, `${a.id}:index2`, `${a.id}:index3`]);
+    await local.remove([`${a.id}:index`, `${a.id}:index2`, `${a.id}:index3`, `${a.id}:index4`]);
     return 'sync'; // loadVaults syncs it after the lock is released
   }
   try {
@@ -301,7 +301,7 @@ async function loadAccount(a, s) {
     if (!validList(cached)) throw new Error('cached list is invalid');
     await setList(a, cached, false);
   } catch {
-    await local.remove([`${a.id}:index`, `${a.id}:index2`, `${a.id}:index3`, `${a.id}:index4`]);
+    await local.remove([`${a.id}:index`, `${a.id}:index2`, `${a.id}:index3`, `${a.id}:index4`, `${a.id}:index5`]);
     return 'sync'; // loadVaults syncs it after the lock is released
   }
 }
@@ -548,7 +548,7 @@ async function removeAccount(a) {
     const stored = await local.get(`${p}ids`);
     const ids = Array.isArray(stored[`${p}ids`]) ? stored[`${p}ids`] : [];
     try {
-      await local.remove([`${p}index`, `${p}index2`, `${p}index3`, `${p}index4`, `${p}eq`, `${p}ids`, `${p}profile`, ...ids.map((id) => `${p}c:${id}`)]);
+      await local.remove([`${p}index`, `${p}index2`, `${p}index3`, `${p}index4`, `${p}index5`, `${p}eq`, `${p}ids`, `${p}profile`, ...ids.map((id) => `${p}c:${id}`)]);
     } finally {
       await session.remove([`${p}key`, `${p}list`, `${p}writes`]);
     }
@@ -583,7 +583,7 @@ async function lockAll() {
 async function fullItem(a, raw) {
   if (!a || !keys[a.id] || !raw || typeof raw !== 'object') throw new Error('Login is no longer available; sync and try again');
   const { [`${a.id}:profile`]: profile } = await local.get(`${a.id}:profile`);
-  if (!profile || typeof profile !== 'object' || typeof profile.privateKey !== 'string') throw new Error('Login profile is missing; sync and try again');
+  if (!profile || typeof profile !== 'object') throw new Error('Login profile is missing; sync and try again');
   const [item] = await bw.decryptVault({ profile, ciphers: [raw] }, keys[a.id]);
   if (!item) throw new Error('Could not decrypt this login; sync and try again');
   return { ...item, a: a.id };
@@ -673,7 +673,7 @@ async function saveItem(a, item, value, authorize = async () => true) {
   if (!await authorize()) return saved;
   // reading the answer needs it; found out only after sending, trying again would make a second login
   const { [`${a.id}:profile`]: profile } = await local.get(`${a.id}:profile`);
-  if (!profile?.privateKey || !await bw.decrypt(profile.privateKey, keys[a.id]).catch(() => null)) throw new Error('This vault has not been downloaded yet; sync and try again');
+  if (!profile || (profile.privateKey && !await bw.decrypt(profile.privateKey, keys[a.id]).catch(() => null))) throw new Error('This vault has not been downloaded yet; sync and try again');
   let raw;
   try {
     raw = await bw.saveCipher(sess(a), keys[a.id], item, value); // outside the lock, like syncAccount
@@ -686,7 +686,7 @@ async function saveItem(a, item, value, authorize = async () => true) {
     if (!await authorize()) return;
     const sessionKey = await session.get(`${a.id}:key`);
     if (acct(a.id) === a && keys[a.id] && sessionKey[`${a.id}:key`] === bw.b64(keys[a.id])) {
-      await storeCipher(a, raw, !!item);
+      await storeCipher(a, raw, !!item).catch((e) => { throw new Error(`Saved, but this list could not be updated; sync instead of saving again (${e.message})`); });
       saved = true;
     }
   });
@@ -1071,6 +1071,7 @@ function saveView() {
       if (!a || !keys[a.id]) return close();
       const item = choice ? await loadItem(choice) : null;
       if (!valid()) return close();
+      if (!item && vault.some((i) => i.password === password && (i.username || '').toLowerCase() === (username || '').toLowerCase() && bw.matches(i, `${origin}/`, equiv.get(i.a)))) return close(); // saved from another tab
       if (item?.password === password) return close(); // saved elsewhere meanwhile
       if (item && (item.username !== choice.username || item.rev !== choice.rev)) throw new Error('This login changed meanwhile; update it by hand');
       const saved = await saveItem(a, item, item ? { ...item, password }

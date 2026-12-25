@@ -195,6 +195,13 @@ console.log('argon2id ok');
   await assert.rejects(bw.saveCipher(s, crypto.getRandomValues(new Uint8Array(64)), null, { name: 'x', uris: [] }), /changed in another app/);
   await assert.rejects(bw.saveCipher(s, key, null, { name: 'x', uris: [] }), /Log in again/);
   assert.equal(sent, null);
+  // a new login whose answer is lost may be there already; one that was refused is not
+  privateKey = null; // an account without one can save too
+  const answering = globalThis.fetch;
+  for (const [post, says] of [[() => { throw new TypeError('Failed to fetch'); }, /may have been saved/], [() => ({ ok: false, status: 502, text: async () => '' }), /may have been saved/], [() => ({ ok: false, status: 400, text: async () => 'no' }), /^Error: POST .ciphers failed \(400\)/]]) {
+    globalThis.fetch = async (u, o) => (o.method === 'POST' ? post() : answering(u, o));
+    await assert.rejects(bw.saveCipher(s, key, null, { name: 'x', uris: [] }), says);
+  }
   globalThis.fetch = realFetch;
   console.log('V2 encryption ok');
 }
@@ -663,7 +670,7 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
 { // "Never lock" after a browser restart: reading the vault from disk changes storage, which must not drop the offer
   const key = new Uint8Array(64).fill(5);
   await localStore.set({ accounts: [{ id: 'n', label: 'N', persistKey: bw.b64(key) }],
-    'n:index4': await bw.encrypt(JSON.stringify([{ id: 'n1', name: 'N', username: 'kept', password: 'p', uris: ['https://two.example'] }]), key) });
+    'n:index5': await bw.encrypt(JSON.stringify([{ id: 'n1', name: 'N', username: 'kept', password: 'p', uris: ['https://two.example'] }]), key) });
   await sessionStore.clear();
   await sendRuntime({ bwliteSubmit: { username: 'after-restart', password: 'pw' } }, { tab: { id: 12 }, url: 'https://two.example/login' });
   assert.equal(sessionStore.data.get('pending:12')?.offer?.username, 'after-restart');

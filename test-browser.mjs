@@ -737,6 +737,24 @@ test('save a new login', async () => {
   await q.close();
 });
 
+test('one login offered in two tabs is saved once', async () => {
+  const tabs = [];
+  for (let n = 0; n < 2; n++) {
+    const p = await visit(url('new'));
+    await submitLogin(p, 'twotabs', 'pw-two');
+    await waitAt(p, '/welcome');
+    await bar(p);
+    tabs.push([p, await reviewSave(p)]);
+  }
+  for (const [p, w] of tabs) {
+    await button(w, 'Save');
+    await gone(w);
+    await p.close();
+  }
+  const made = (await Promise.all([work, ben].map(async (u) => (await decrypted(u)).filter((i) => i.username === 'twotabs').map((i) => [u, i.id])))).flat();
+  assert.equal(made.length, 1);
+});
+
 test('the same login again is not offered; a changed password is an update', async () => {
   const p = await visit(url('new'));
   await submitLogin(p, 'newbie', 'pw-new');
@@ -2246,6 +2264,29 @@ test('sync: two at once and a save in between all finish, and every window follo
   for (const x of [p, q, r]) await x.close();
 });
 
+test('an account without a private key can add and edit; a save the list cannot take says it was saved', async () => {
+  const p = await popupTab(), old = [work.privateKey, ben.privateKey], had = new Set([...work.ciphers.keys(), ...ben.ciphers.keys()]);
+  work.privateKey = ben.privateKey = null;
+  await button(p, 'sync');
+  await until('the sync', async () => Object.entries(await storage(p, 'local')).filter(([k]) => k.endsWith(':profile')).every(([, v]) => v.privateKey === null));
+  await button(p, 'new');
+  await form(p, { Name: 'Keyless', Username: 'keyless', Password: 'x' });
+  await button(p, 'Save');
+  await until('the list', () => has(p, '#search'));
+  await button(p, 'new');
+  await form(p, { Name: 'Unlisted', Username: 'unlisted', Password: 'x' });
+  await p.eval(() => { const set = chrome.storage.local.set; chrome.storage.local.set = (v) => (Object.keys(v).some((k) => k.includes(':c:')) ? Promise.reject(new Error('disk full')) : set.call(chrome.storage.local, v)); });
+  await button(p, 'Save');
+  await shows(p, 'Saved, but this list could not be updated');
+  [work.privateKey, ben.privateKey] = old;
+  const added = [work, ben].flatMap((u) => [...u.ciphers.keys()].filter((id) => !had.has(id)).map((id) => u.ciphers.delete(id)));
+  assert.equal(added.length, 2);
+  await reload(p);
+  await button(p, 'sync');
+  await until('both gone', async () => !(await cached(p)).some((i) => ['keyless', 'unlisted'].includes(i.username)));
+  await p.close();
+});
+
 test('a save counts even when the server is gone right after', async () => {
   const p = await popupTab(), q = await popupTab();
   let release;
@@ -2786,7 +2827,7 @@ test('damaged caches are rebuilt', async () => {
   await p.eval(async () => {
     const [s, l] = [await chrome.storage.session.get(null), await chrome.storage.local.get(null)];
     await chrome.storage.session.set(Object.fromEntries(Object.keys(s).filter((k) => k.endsWith(':list')).map((k) => [k, '{broken'])));
-    await chrome.storage.local.set(Object.fromEntries(Object.keys(l).filter((k) => k.endsWith(':index4')).map((k) => [k, '2.broken|x|y'])));
+    await chrome.storage.local.set(Object.fromEntries(Object.keys(l).filter((k) => k.endsWith(':index5')).map((k) => [k, '2.broken|x|y'])));
   });
   await p.close();
   const q = await visit(url('site')); // the background meets them first
