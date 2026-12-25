@@ -195,9 +195,12 @@ async function start() {
   // The save offer is a tiny extension-owned window. It must never fall
   // through to the full login/unlock/vault views when its account closed.
   if (mode === 'save' && (!accounts.length || !unlocked().length)) return closeSave();
-  if (!accounts.length) return loginView();
-  if (!unlocked().length) return unlockView();
+  // the popup closes when you go and read the mail with the code: carry on where that login was
+  const waiting = !mode && Date.now() - s.login?.at < CODE_LASTS && s.login;
+  if (!accounts.length) return loginView(waiting);
+  if (!unlocked().length) return waiting ? loginView(waiting) : unlockView();
   const problems = await loadVaults(await session.get(null)); // not s: another window may have synced since
+  if (waiting) return loginView(waiting);
   vaultView();
   if (problems) status(problems);
   if (mode !== 'save') refreshStale(); // for a passkey too: it may have been made on another device
@@ -380,48 +383,81 @@ function refreshView() {
   return true;
 }
 
-function loginView() {
+const CODE_LASTS = 5 * 60e3; // what Bitwarden gives an emailed code
+
+// waiting: a login whose code was emailed before the popup closed: { server, email, label, message, kind, provider, at }
+function loginView(waiting) {
   if (mode === 'save') return closeSave();
-  const server = h('input', { value: accounts.at(-1)?.server || 'https://vault.bitwarden.com', required: true });
-  const email = h('input', { inputMode: 'email', required: true }); // not type=email: that refuses letters like ł
+  const server = h('input', { value: waiting ? waiting.server : accounts.at(-1)?.server || 'https://vault.bitwarden.com', required: true });
+  const email = h('input', { value: waiting ? waiting.email : '', inputMode: 'email', required: true }); // not type=email: that refuses letters like ł
   const pw = h('input', { type: 'password', required: true });
-  const label = h('input', { placeholder: 'Defaults to the email' });
+  const label = h('input', { value: waiting ? waiting.label : '', placeholder: 'Defaults to the email' });
   const code = h('input', { autocomplete: 'one-time-code' });
   const codeField = h('label', { hidden: true }, h('span'), code);
   const btn = h('button', { className: 'primary' }, 'Log in');
   const err = h('p', { className: 'err' });
-  let need;
-  const form = h('form', {
-    onsubmit: (e) => {
-      e.preventDefault();
-      run(btn, err, async () => {
-        const srv = server.value.trim().replace(/\/+$/, ''), mail = email.value.trim();
-        // the same vault again (after a master password or KDF change elsewhere) is logged in again in place
-        const old = accounts.find((a) => a.server === srv && a.email.toLowerCase() === mail.toLowerCase());
-        if (!st.deviceId) await local.set({ deviceId: (st.deviceId = crypto.randomUUID()) }); // one id per install avoids new-device emails
-        try {
-          const r = await bw.login(srv, mail, pw.value, st.deviceId, need && { kind: need, value: code.value.trim() }, old?.twoFactorToken);
-          const fields = { kdf: r.kdf, protectedKey: r.protectedKey, tokens: r.tokens, ...(r.twoFactorToken && { twoFactorToken: r.twoFactorToken }) };
-          const a = old || { id: newId(), server: srv, email: mail, label: label.value.trim() || mail, ...fields };
-          await (old ? update(old, fields) : updateAccounts((list) => [...list, a]));
-          await setKey(a, r.userKey);
-          await syncAccount(a);
-          merge();
-          vaultView();
-        } catch (e) {
-          if (!e.need) throw e;
-          need = e.need;
-          codeField.hidden = false;
-          codeField.firstChild.textContent = e.message;
-          code.focus();
-        }
-      });
-    },
-  },
-    field('Server', server), field('Email', email), field('Master password', pw), field('Label', label), codeField,
-    h('div', { className: 'inline' }, btn, accounts.length && h('button', { type: 'button', onclick: accountsView }, 'Cancel')), err);
+  const send = h('button', { type: 'button', className: 'link', hidden: true, onclick: () => form.reportValidity() && submit({ kind: 'send' }) });
+  const app = h('button', { type: 'button', className: 'link', hidden: true, onclick: () => { ask({ ...need, provider: 0, message: 'Authenticator code' }); code.focus(); } }, 'Use the authenticator app instead');
+  let need, cancelled = false;
+  const ask = (n) => {
+    need = n;
+    code.value = '';
+    codeField.hidden = false;
+    codeField.firstChild.textContent = n.message;
+    app.hidden = n.provider !== 1 || !n.canApp;
+    if (n.provider === 0) session.remove('login'); else session.set({ login: n });
+    send.hidden = n.provider === 0 && !n.canEmail;
+    send.textContent = n.provider === 0 ? 'Email me a code instead' : 'Send a new code';
+  };
+  server.oninput = email.oninput = () => { // a code is for the account it was asked for
+    if (!need) return;
+    need = null;
+    codeField.hidden = send.hidden = app.hidden = true;
+    session.remove('login');
+  };
+  // while a request runs only Cancel works, so its answer is always for what the form shows
+  const lock = (on) => {
+    for (const i of [server, email, pw, label, code]) i.readOnly = on;
+    send.disabled = app.disabled = on;
+  };
+  const submit = (again) => !btn.disabled && run(btn, err, async () => {
+    lock(true);
+    const srv = server.value.trim().replace(/\/+$/, ''), mail = email.value.trim();
+    // the same vault again (after a master password or KDF change elsewhere) is logged in again in place
+    const old = accounts.find((a) => a.server === srv && a.email.toLowerCase() === mail.toLowerCase());
+    if (!st.deviceId) await local.set({ deviceId: (st.deviceId = crypto.randomUUID()) }); // one id per install avoids new-device emails
+    const given = !again && need?.server === srv && need.email === mail && { kind: need.kind, provider: need.provider, value: code.value.trim() };
+    try {
+      const r = await bw.login(srv, mail, pw.value, st.deviceId, again || given, old?.twoFactorToken);
+      if (cancelled) return;
+      if (cancel) cancel.disabled = true; // the vault is being added
+      await session.remove('login');
+      const fields = { kdf: r.kdf, protectedKey: r.protectedKey, tokens: r.tokens, ...(r.twoFactorToken && { twoFactorToken: r.twoFactorToken }) };
+      const a = old || { id: newId(), server: srv, email: mail, label: label.value.trim() || mail, ...fields };
+      await (old ? update(old, fields) : updateAccounts((list) => [...list, a]));
+      await setKey(a, r.userKey);
+      await syncAccount(a);
+      merge();
+      vaultView();
+    } catch (e) {
+      if (cancelled) return;
+      if (!e.need) throw e;
+      const typed = code.value;
+      ask({ server: srv, email: mail, label: label.value, message: e.message, kind: e.need, provider: e.provider, canEmail: e.canEmail, canApp: e.canApp, at: given ? need.at : Date.now() });
+      if (given) code.value = typed;
+      code.focus();
+    } finally {
+      lock(false);
+      if (cancel) cancel.disabled = false;
+    }
+  });
+  const cancel = accounts.length && h('button', { type: 'button', onclick: () => { cancelled = true; session.remove('login'); accountsView(); } }, 'Cancel');
+  const form = h('form', { onsubmit: (e) => { e.preventDefault(); submit(); } },
+    field('Server', server), field('Email', email), field('Master password', pw), field('Label', label), codeField, h('div', { className: 'inline' }, send, app),
+    h('div', { className: 'inline' }, btn, cancel), err);
   render(title(accounts.length ? 'Add vault' : 'BW Lite'), form);
-  email.focus();
+  if (waiting) ask(waiting);
+  (waiting ? pw : email).focus();
 }
 
 // One password box for every locked vault: each vault it opens unlocks, the rest stay locked.
@@ -472,7 +508,7 @@ function accountsView() {
     h('p', { className: 'muted' }, 'Order is the autofill priority: the first vault with a login for the site fills, unless you last used another one there.'),
     h('div', { className: 'list' }, rows),
     h('div', { className: 'inline' },
-      h('button', { className: 'primary', onclick: loginView }, 'Add vault'),
+      h('button', { className: 'primary', onclick: () => loginView() }, 'Add vault'),
       h('button', { onclick: () => (unlocked().length ? vaultView() : unlockView()) }, 'Done')));
 }
 

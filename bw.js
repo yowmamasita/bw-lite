@@ -30,7 +30,6 @@ export function urls(server) {
 
 // --- keys ---------------------------------------------------------------
 
-// kdf.salt: what the server says the account is salted with; without one it is the email.
 export async function makeMasterKey(password, email, kdf) {
   const salt = te.encode(kdf.salt || email.trim().toLowerCase());
   if (kdf.kdf === 0) {
@@ -100,28 +99,33 @@ async function post(url, body, headers = {}) {
   return { ok: r.ok, status: r.status, json: await r.json().catch(() => ({})) };
 }
 
+// salt: only one that is really another than the email. The official apps ignore it and use the email in lower case, so one
+// that differs in case or spaces must not be used.
+const norm = (s) => String(s || '').trim().toLowerCase();
 export async function prelogin(server, email) {
   const { identity, api } = urls(server);
   for (const base of [identity, api]) {
     const r = await post(`${base}/accounts/prelogin`, JSON.stringify({ email }), { 'Content-Type': 'application/json' });
-    if (r.ok) return { kdf: r.json.kdf, kdfIterations: r.json.kdfIterations, kdfMemory: r.json.kdfMemory, kdfParallelism: r.json.kdfParallelism, ...(r.json.salt && { salt: r.json.salt }) };
+    if (r.ok) return { kdf: r.json.kdf, kdfIterations: r.json.kdfIterations, kdfMemory: r.json.kdfMemory, kdfParallelism: r.json.kdfParallelism, ...(norm(r.json.salt) !== norm(email) && r.json.salt && { salt: r.json.salt }) };
   }
   throw new Error('Could not reach the server (prelogin failed)');
 }
 
 const tokens = (j) => ({ access: j.access_token, refresh: j.refresh_token, expires: Date.now() + j.expires_in * 1000 });
 
-// code: {kind: '2fa' | 'device', value} on the second attempt, after login threw an error with .need set.
+// code: {kind: '2fa', value, provider} or {kind: 'device', value} on the second attempt, after login threw an error with .need
+// set; {kind: 'send'} asks for a new code by email. provider: 0 authenticator app, 1 email. An emailed code was sent when that
+// error arrives, unless a code was given; .canEmail and .canApp say which of the two the account has.
 // remember: the twoFactorToken an earlier 2FA login returned, tried before asking for a code.
 export async function login(server, email, password, deviceId, code, remember) {
   const kdf = await prelogin(server, email);
-  const mk = await makeMasterKey(password, email, kdf);
+  const mk = await makeMasterKey(password, email, kdf), hash = await passwordHash(mk, password);
   const body = new URLSearchParams({
-    grant_type: 'password', username: email, password: await passwordHash(mk, password), scope: 'api offline_access',
+    grant_type: 'password', username: email, password: hash, scope: 'api offline_access',
     client_id: 'browser', deviceType: '2', deviceIdentifier: deviceId, deviceName: 'chrome',
   });
-  if (code?.kind === '2fa') body.append('twoFactorToken', code.value), body.append('twoFactorProvider', '0'), body.append('twoFactorRemember', '1');
-  else if (remember) body.append('twoFactorToken', remember), body.append('twoFactorProvider', '5'); // 5 = remember; a stale one gets the 2FA prompt again
+  if (code?.kind === '2fa') body.append('twoFactorToken', code.value), body.append('twoFactorProvider', code.provider), body.append('twoFactorRemember', '1');
+  else if (remember && code?.kind !== 'send') body.append('twoFactorToken', remember), body.append('twoFactorProvider', '5'); // 5 = remember; a stale one gets the 2FA prompt again
   if (code?.kind === 'device') body.append('newDeviceOtp', code.value);
   const authEmail = b64(te.encode(email)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const r = await post(`${urls(server).identity}/connect/token`, body, { 'Content-Type': 'application/x-www-form-urlencoded', 'Auth-Email': authEmail });
@@ -129,8 +133,16 @@ export async function login(server, email, password, deviceId, code, remember) {
   if (!r.ok) {
     const providers = j.TwoFactorProviders2 || j.twoFactorProviders2;
     if (providers) {
-      if (!('0' in providers)) throw new Error('Only authenticator-app 2FA is supported');
-      throw Object.assign(new Error('Authenticator code'), { need: '2fa' });
+      const canEmail = '1' in providers;
+      if (!canEmail && !('0' in providers)) throw new Error('Only authenticator app and email 2FA are supported');
+      const provider = code?.kind === '2fa' ? code.provider : canEmail && (code || !('0' in providers)) ? 1 : 0;
+      if (provider === 1 && code?.kind !== '2fa') { // the server sends nothing by itself
+        const sent = await post(`${urls(server).api}/two-factor/send-email-login`, JSON.stringify({ email, masterPasswordHash: hash, deviceIdentifier: deviceId }),
+          { 'Content-Type': 'application/json', 'Device-Identifier': deviceId });
+        if (!sent.ok) throw new Error(sent.json.ErrorModel?.Message || sent.json.errorModel?.message || sent.json.message || `The code could not be emailed (${sent.status})`);
+      }
+      const to = providers[1]?.Email || providers[1]?.email;
+      throw Object.assign(new Error(provider ? `Code emailed to ${to || 'you'}` : 'Authenticator code'), { need: '2fa', provider, canEmail, canApp: '0' in providers });
     }
     if (/new device/i.test(JSON.stringify(j))) throw Object.assign(new Error('Code emailed to you'), { need: 'device' });
     const message = j.ErrorModel?.Message || j.errorModel?.message || j.message || j.error_description || `Login failed (${r.status})`;
