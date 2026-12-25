@@ -139,6 +139,10 @@ const PAGES = {
   '/starred': `<form method=post action=/welcome><input name=email value="l***@step.example" readonly><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
   '/barenew': `<form method=post action=/welcome><input type=password><button type=button id=show onclick="const p=this.form.querySelector('input'),n=document.createElement('input');n.value=p.value;p.replaceWith(n)">Show</button><input id=pw type=password autocomplete=new-password><input id=again type=password autocomplete=new-password><button id=go>Change</button></form>`,
   '/justcode': `<form method=post action=/welcome><input id=pw type=password name=code inputmode=numeric maxlength=6><button id=go>Verify</button></form>`,
+  '/register2': `<form method=post action=/welcome><input id=mail type=email name=email><input id=nick name=login><input id=pw type=password name=password><input id=again type=password name=confirm><button id=go>Register</button></form>`,
+  '/barenew1': `<form method=post action=/welcome><input type=password><button type=button id=show onclick="const p=this.form.querySelector('input'),n=document.createElement('input');n.value=p.value;p.replaceWith(n)">Show</button><input id=pw type=password autocomplete=new-password><button id=go>Change</button></form>`,
+  '/remember': `<form method=post action=/welcome><input id=pw type=password name=code inputmode=numeric maxlength=6><input type=checkbox name=remember><button id=go>Verify</button></form>`,
+  '/halfmarked': `<form method=post action=/welcome><input id=user type=email name=email><input id=pw type=password name=password autocomplete=new-password><input id=again type=password name=confirm><button id=go>Register</button></form>`,
   '/company2': `<form method=post action=/welcome><input id=company name=login_company><input id=acct name=kunde><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
   '/recovery': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.type='text';pw.name='recovery_code';pw.value='';this.id='verify'">Next</button>`,
   '/swap2': `<form method=post action=/welcome><input id=user type=email name=email><input id=pw type=password name=user[password]><button type=button id=show onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;pw.replaceWith(n)">Show</button><button id=go>Sign in</button></form>`,
@@ -1029,7 +1033,7 @@ test('Fill keeps out of the new password when the current one was shown in a fie
   await p.close();
 }, 'Chrome');
 
-for (const page of ['/verify', '/justcode']) test(`a masked verification code field does not get the password: ${page.slice(1)}`, async () => {
+for (const page of ['/verify', '/justcode', '/remember', '/halfmarked']) test(`a verification code or new password field does not get the password: ${page.slice(1)}`, async () => {
   const p = await visit(url('site', page));
   const popup = await toolbarPopup(p);
   await button(popup, 'Fill');
@@ -1053,13 +1057,38 @@ test('a shown current password without any name: no fill into the new one, and i
   await p.press('Escape');
   await p.click('#go');
   await waitAt(p, '/welcome');
-  await sleep(300);
-  assert.equal(await has(p, 'bwlite-save'), false);
+  await bar(p);
+  const w = await reviewSave(p);
+  await shows(w, 'Update the password for ben?'); // the login with that old password
+  await button(w, 'Not now');
+  await gone(w);
   await p.close();
 }, 'Chrome');
 
-test('a registration with a contact email saves the chosen username', async () => {
-  const p = await visit(url('step', '/register'));
+for (const early of [true, false]) test(`a two-field password change where Show replaced the old one: ${early ? 'typed before' : 'typed after'}`, async () => {
+  const p = await visit(url('multi', '/barenew1'));
+  if (early) { await p.click('input'); await p.type('pw-m1'); await p.press('Escape'); }
+  await p.click('#show');
+  if (!early) { await p.click('input'); await p.type('pw-m1'); await p.press('Escape'); }
+  await p.click('#pw'); await p.type('pw-new');
+  await p.press('Escape');
+  await p.click('#go');
+  await waitAt(p, '/welcome');
+  if (early) { // known for the old password: the update finds its login
+    await bar(p);
+    const w = await reviewSave(p);
+    await shows(w, 'Update the password for m1?');
+    await button(w, 'Not now');
+    await gone(w);
+  } else {
+    await sleep(300);
+    assert.equal(await has(p, 'bwlite-save'), false);
+  }
+  await p.close();
+});
+
+for (const page of ['/register', '/register2']) test(`a registration with a contact email saves the chosen username: ${page.slice(1)}`, async () => {
+  const p = await visit(url('step', page));
   for (const [id, v] of [['#mail', 'eve@contact.example'], ['#nick', 'evening'], ['#pw', 'pw-reg'], ['#again', 'pw-reg']]) { await p.click(id); await p.type(v); }
   await p.press('Escape');
   await p.click('#go');

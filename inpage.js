@@ -27,7 +27,7 @@ if (!globalThis.bwliteFill) {
       || (!/passw|pwd/i.test(name) && /(verif[a-z]*|auth[a-z]*|security|recovery|backup|sms|login)[-_]?code|verification|two[-_]?factor/i.test(name))
       // just "code": a few digits, alone in its form
       || (i.type === 'password' && /(^|[^a-z])code$/i.test(i.name || i.id) && i.inputMode === 'numeric' && i.maxLength > 3 && i.maxLength < 9
-        && i.form?.querySelectorAll('input:not([type=hidden])').length === 1);
+        && i.form?.querySelectorAll('input:not([type=hidden], [type=checkbox], [type=radio], [type=submit], [type=button])').length === 1);
   };
   // "Show password" changes the type, or puts another field in its place that says what it is or has the same telling name.
   // Any other name proves nothing: the next step may use it for the username.
@@ -39,21 +39,22 @@ if (!globalThis.bwliteFill) {
   // (Longer ones are the same PIN, sent early by the click on "show password".)
   const unclear = (i) => i.type === 'text' && submitted.has(i) && !i.value.startsWith(submitted.get(i)) && /^\d{4,10}$/.test(i.value);
   let sent = ''; // the last password sent from this page
-  const fromVault = new Set(); // passwords filled in here
+  const fromVault = new Set(), typed = new Set(); // passwords filled in here; those in a password field at a click or submit
   const loginFields = (loose, reading) => {
     const root = document.activeElement?.closest('form') || document;
     const all = [...root.querySelectorAll('input')].filter((i) => visible(i, reading));
     for (const i of all) if (i.type === 'password') (passwords.set(i, identity(i)), names(i).forEach((n) => secrets.add(n)));
     const isName = (i) => i.type === 'email' || /user|mail|login/i.test(i.autocomplete + i.name + i.id);
-    let fields = all.filter(isPassword);
+    const shown = (i) => i.type === 'text' && !isCode(i) && !isName(i);
+    let fields = all.filter((i) => isPassword(i) || (shown(i) && typed.has(i.value)));
     // one put in its place that says nothing: it has the text sent at that click, or more
-    if (!fields.length && sent) fields = all.filter((i) => i.type === 'text' && !isCode(i) && !isName(i) && i.value.startsWith(sent)).slice(0, 1);
+    if (!fields.length && sent) fields = all.filter((i) => shown(i) && i.value.startsWith(sent)).slice(0, 1);
     const pw = fields[0];
     const texts = (pw ? all.slice(0, all.indexOf(pw)) : all).filter((i) => ['text', 'email', 'tel', reading && 'hidden'].includes(i.type) && !fields.includes(i)
       && !(isCode(i) && (/one-time-code/i.test(i.getAttribute('autocomplete')) || !/user|mail/i.test(i.name + i.id))));
     const named = texts.find(isName);
     // the last one before the password, but a display name is not the username where another field clearly is
-    const marked = (i) => i.getAttribute('autocomplete') === 'username', clear = (i) => i.type === 'email' || /mail|username|userid/i.test(i.autocomplete + i.name + i.id) || /user[-_](name|id)$/i.test(i.name || i.id);
+    const marked = (i) => i.getAttribute('autocomplete') === 'username', clear = (i) => i.type === 'email' || /mail|username|userid/i.test(i.autocomplete + i.name + i.id) || /user[-_](name|id)$|(^|[^a-z])(user|login)\]?$/i.test(i.name || i.id);
     const likely = (i) => [i.name, i.id].some((n) => /(^|[^a-z])(user|login|account)\]?$/i.test(n));
     const last = (test) => texts.findLast((i) => test(i) && !isCode(i)); // a code only where there is nothing else
     const user = pw ? last(marked) || (reading && all.find((i) => marked(i) && i.value)) || last(clear) || last(likely) || last(() => true) || texts.at(-1)
@@ -61,11 +62,13 @@ if (!globalThis.bwliteFill) {
     return { fields, user, pw, guess: !pw && user !== named };
   };
 
+  const nameless = (i) => i.type === 'text' && !i.name && !i.id && !i.autocomplete; // maybe a password that Show put there
   const ours = new WeakMap(); // field -> what was filled there
   let filling = false; // the fill focuses the fields; that must not reopen the menu under them
   globalThis.bwliteFill = (username, password, code) => {
     const { user, pw, fields } = loginFields(true);
-    if (fields.length > 1 && fields.every((i) => /new-password/i.test(i.getAttribute('autocomplete')))) return false; // nothing here asks for the old one
+    // it asks for a new password; on a login form some sites say so too, to keep the browser from filling it
+    if (/new-password/i.test(pw?.getAttribute('autocomplete')) && (fields.length > 1 || (user && nameless(user)))) return false;
     if (pw?.value && !password && ours.get(pw) !== pw.value) return false; // its username beside another login's password
     let filled = false;
     const set = (el, v) => {
@@ -148,12 +151,13 @@ if (!globalThis.bwliteFill) {
   };
   function capture() {
     const { fields, user, guess } = loginFields(true, true), pws = fields.filter((i) => i.value);
+    for (const i of pws) typed.add(i.value);
     // a button on a form that isn't filled in, or whose repeated password differs (Cancel, Show): takes back what an earlier click sent
     const unfinished = pws.length < fields.length || (pws.length > 2 && pws.at(-1).value !== pws.at(-2).value);
     if (unfinished) return send({ username: pws.length ? '' : user?.value.trim() || '', password: '', guess, unfinished });
     // a password filled from the vault is saved already, whoever's it is
-    // (and a nameless field before two passwords may be the old one, shown)
-    const unsure = pws.some(unclear) || (pws.length > 1 && user?.type === 'text' && !user.name && !user.id && !user.autocomplete) || fromVault.has(pws.at(-1)?.value);
+    // (and a nameless field before a new one may be the old one, shown)
+    const unsure = pws.some(unclear) || (!!user && nameless(user) && (pws.length > 1 || /new-password/i.test(pws[0]?.getAttribute('autocomplete')))) || fromVault.has(pws.at(-1)?.value);
     if (!unsure) for (const i of pws) submitted.set(i, i.value);
     if (pws.length) sent = pws.at(-1).value;
     const username = user && !(isCode(user) && (pws.length ? /^\d+$/.test(user.value) : !user.value.includes('@'))) ? user.value.trim() : '';
