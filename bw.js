@@ -154,6 +154,7 @@ export async function api(s, path, method = 'GET', body) {
   if (Date.now() > s.tokens.expires - 60e3) await s.onTokens?.((s.tokens = await refresh(s.server, s.tokens.refresh)));
   const r = await fetch(urls(s.server).api + path, {
     method, body: body && JSON.stringify(body),
+    cache: 'no-store', // nothing of it on disk, and Chrome downloads two vaults of one server at the same time
     headers: { ...CLIENT, Authorization: `Bearer ${s.tokens.access}`, ...(body && { 'Content-Type': 'application/json' }) },
   });
   if (!r.ok) throw new Error(`${method} ${path} failed (${r.status}): ${(await r.text()).slice(0, 200)}`);
@@ -210,12 +211,15 @@ export async function saveCipher(s, userKey, item, v) {
   c.name = await e(v.name);
   c.notes = await e(v.notes);
   Object.assign(c.login, { username: await e(v.username), password: await e(v.password), totp: await e(v.totp) });
+  const old = item?.uris || [];
   c.login.uris = await Promise.all(v.uris.map(async (u, n) => {
-    const i = item?.uris.indexOf(u) ?? -1; // an edited URL keeps the match type of the one in its place
+    // Which old URL this was, for its match type: the same one in the same place (a URL can be listed twice), else the same
+    // one elsewhere, else it is an edit of the one in its place, unless that one is still listed.
+    const i = old[n] === u ? n : old.includes(u) ? old.indexOf(u) : v.uris.includes(old[n]) ? -1 : n;
     return {
       uri: await encrypt(u, key),
       uriChecksum: await encrypt(b64(await sha256(u)), key), // official clients drop a URI whose checksum doesn't match
-      match: item?.raw.login?.uris?.[i >= 0 ? i : n]?.match ?? null,
+      match: item?.raw.login?.uris?.[i]?.match ?? null,
     };
   }));
   // one passkey per login, as in the official clients: saving one replaces the old

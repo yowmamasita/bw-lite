@@ -16,7 +16,7 @@ if (!globalThis.bwliteFill) {
   // for something else (the code of the next step), which changes more than its type.
   const passwords = new WeakMap();
   const identity = (i) => [i.name, i.id, i.autocomplete, i.inputMode, i.maxLength, i.placeholder].join('\n');
-  const isPassword = (i) => i.type === 'password' || passwords.get(i) === identity(i);
+  const isPassword = (i) => i.type === 'password' || (i.type === 'text' && passwords.get(i) === identity(i));
   const loginFields = (loose) => {
     const root = document.activeElement?.closest('form') || document;
     const all = [...root.querySelectorAll('input')].filter(visible);
@@ -115,6 +115,7 @@ if (!globalThis.bwliteFill) {
   // --- the save bar, top frame only
   let bar;
   const removeBar = () => { bar?.remove(); bar = null; };
+  const drop = (key) => { removeBar(); chrome.runtime.sendMessage({ bwliteSaveDrop: key }).catch(() => {}); }; // and forget the password
   const button = (root, text, onclick) => {
     const b = document.createElement('button');
     b.textContent = text;
@@ -146,11 +147,11 @@ if (!globalThis.bwliteFill) {
       if (result?.opened) removeBar();
       else review.disabled = false;
     });
-    button(box, '×', (e) => e.isTrusted && removeBar()).title = 'Dismiss';
+    button(box, '×', (e) => e.isTrusted && drop(key)).title = 'Dismiss';
     root.append(box);
     document.documentElement.append(bar);
     const shownBar = bar;
-    setTimeout(() => bar === shownBar && removeBar(), 60e3); // the offer itself expires then
+    setTimeout(() => bar === shownBar && drop(key), 60e3); // the offer expires then
   };
   chrome.runtime.onMessage.addListener((m) => {
     if (typeof m?.bwliteBar !== 'string' || !/^[0-9a-f-]{20,100}$/.test(m.bwliteBar) || window !== top) return;

@@ -127,10 +127,11 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 chrome.action.setBadgeBackgroundColor({ color: '#555' });
 
-// A check that this login's vault stays open with the same key; a sync meanwhile is fine.
+// A check that this login's vault stays open with the same key and no sync changed or removed the login.
 async function stillOpen(item) {
-  const name = `${item.a}:key`, { [name]: key } = await session.get(name);
-  return async () => !!key && (await session.get(name))[name] === key;
+  const name = `${item.a}:key`, { [name]: key } = await session.get(name), was = JSON.stringify(item);
+  return async () => !!key && (await session.get(name))[name] === key
+    && JSON.stringify((await vault()).items.find((i) => i.a === item.a && i.id === item.id)) === was;
 }
 
 // --- autofill shortcut (Ctrl/Cmd+Shift+L): the top login, as the popup's highlighted Fill -------------
@@ -149,7 +150,7 @@ chrome.commands.onCommand.addListener(async (command, tab) => {
 
 // session storage pending:<tabId> -> { at, username, url, origin, offer? }: the service worker is stopped when idle,
 // often between the two steps of a two-step login
-async function submitted(tabId, frameId, url, credentials) {
+async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, credentials) {
   if (!credentials || typeof credentials !== 'object') return;
   let { username, password, href } = credentials;
   if (!Number.isInteger(tabId) || !http(url) || typeof username !== 'string' || typeof password !== 'string') return;
@@ -158,7 +159,11 @@ async function submitted(tabId, frameId, url, credentials) {
   const now = Date.now(), origin = page.origin, key = `pending:${tabId}`;
   const { [key]: old } = await session.get(key);
   const prev = old && now - old.at <= 60e3 && old.origin === origin ? old : null;
-  if (!password) return session.set({ [key]: { at: now, username, url, origin } }); // username step of a two-step login
+  if (!password) {
+    // The code after a password, sent with the username still on the page or taken for one: the offer stands.
+    if (prev?.offer && (username === prev.username || /^\d{4,10}$/.test(username))) return session.set({ [key]: { ...prev, at: now } });
+    return session.set({ [key]: { at: now, username, url, origin } }); // username step of a two-step login
+  }
   username ||= prev?.username || '';
   const v = await vault();
   if (!v.open || v.neverSave.includes(new URL(url).hostname)) return session.remove(key);
@@ -172,13 +177,15 @@ async function submitted(tabId, frameId, url, credentials) {
   // domain: sign-in often lands on another subdomain (login.example.com -> app.example.com)
   await session.set({ [key]: { at: now, username, url, origin, offer: { ...offer, password, origin, domain: bw.baseDomain(page.hostname) } } });
   // a single-page app may have moved on before this was stored; onUpdated then found nothing to offer
-  const tab = frameId === 0 && typeof href === 'string' && await chrome.tabs.get(tabId).catch(() => null);
-  if (tab?.status === 'complete' && tab.url && tab.url !== href) await offerSave(tabId, tab);
+  const from = frameId === 0 ? href : tabUrl; // where the tab was; a frame knows only its own address
+  const tab = typeof from === 'string' && await chrome.tabs.get(tabId).catch(() => null);
+  if (tab?.status === 'complete' && tab.url && tab.url !== from) await offerSave(tabId, tab);
 }
 chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   if (info.url || info.status === 'complete') badge(tabId, tab.url);
   // loaded, or a single-page app moved to another URL
   if (!(info.status === 'complete' || (info.url && tab.status === 'complete'))) return;
+  await forgetOffer(tabId, (key, offer) => offer.expires <= Date.now()); // left behind by a page that is gone
   await offerSave(tabId, tab);
 });
 async function offerSave(tabId, tab) {
@@ -194,10 +201,19 @@ async function offerSave(tabId, tab) {
   try { current = new URL(tab.url); } catch { return; }
   if (!http(tab.url) || bw.baseDomain(current.hostname) !== p.offer.domain) return;
   const key = crypto.randomUUID();
-  await session.set({ [`save:${key}`]: { ...p.offer, tabId, expires: Date.now() + 60e3 } });
+  await forgetOffer(tabId); // its bar is replaced
+  await session.set({ [`save:${key}`]: { ...p.offer, tabId, expires: Date.now() + 60e3 }, [`bar:${tabId}`]: key });
   chrome.tabs.sendMessage(tabId, { bwliteBar: key }, { frameId: 0 }).catch(() => session.remove(`save:${key}`));
 }
-chrome.tabs.onRemoved.addListener((tabId) => session.remove(`pending:${tabId}`));
+// bar:<tabId> is the offer that tab's save bar shows. Its password goes with the bar, unless its window is open.
+async function forgetOffer(tabId, onlyIf = () => true) {
+  const name = `bar:${tabId}`, { [name]: key } = await session.get(name);
+  if (!key) return;
+  const { [`save:${key}`]: offer } = await session.get(`save:${key}`);
+  if (offer && !onlyIf(key, offer)) return;
+  await session.remove(offer?.opened ? name : [name, `save:${key}`]);
+}
+chrome.tabs.onRemoved.addListener((tabId) => { session.remove(`pending:${tabId}`); forgetOffer(tabId); });
 
 // The page bar only asks for review. The offer itself stays in session storage
 // and is opened in an extension window after Chrome authenticates the sender's
@@ -302,7 +318,9 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
       : Promise.resolve({ bwliteRes: m.bwliteReq, fallback: true })
     : m?.bwliteMenu === true && sender.tab && http(sender.url) ? menu(sender)
     : typeof m?.bwliteFillKey === 'string' && m.bwliteFillKey.length < 200 && sender.tab && http(sender.url) ? fillFromMenu(m.bwliteFillKey, sender)
-    : m?.bwliteSubmit && sender.tab ? submitted(sender.tab.id, sender.frameId, sender.url, m.bwliteSubmit).then(() => null)
+    : m?.bwliteSubmit && sender.tab ? submitted(sender, m.bwliteSubmit).then(() => null)
+    : typeof m?.bwliteSaveDrop === 'string' && sender.tab && sender.frameId === 0 ? forgetOffer(sender.tab.id, (key) => key === m.bwliteSaveDrop).then(() => null)
+    : requestId(m?.bwliteAbort) && senderOrigin ? abortPasskey(m.bwliteAbort, sender.tab.id).then(() => null)
     : typeof m?.bwliteSaveOpen === 'string' ? openSave(m.bwliteSaveOpen, sender)
     : m?.bwliteUsed && typeof m.bwliteUsed.a === 'string' && m.bwliteUsed.a.length < 65
       && typeof m.bwliteUsed.id === 'string' && m.bwliteUsed.id.length < 200 ? markUsed(m.bwliteUsed)
@@ -336,6 +354,14 @@ async function fillFromMenu(k, sender) {
 // --- passkeys: check the request and open a BW Lite window for it; that window (popup.js passkeyView) answers the
 // page directly. The origin comes from Chrome (sender.origin), never from the page.
 
+// The page gave up on a request: dropping the hand-off closes its window. One that isn't stored yet never will be.
+const aborted = new Set();
+const abortPasskey = (id, tabId) => withStateLock(async () => {
+  const [name] = Object.entries(await session.get(null)).find(([k, r]) => k.startsWith('pk:') && r?.tabId === tabId && r.id === id) || [];
+  if (name) await session.remove(name);
+  else aborted.add(id);
+});
+
 async function passkey({ bwliteReq, kind, options: o }, { origin, tab, documentId }) {
   const fallback = { bwliteRes: bwliteReq, fallback: true };
   let page;
@@ -354,6 +380,7 @@ async function passkey({ bwliteReq, kind, options: o }, { origin, tab, documentI
   // One window per tab; the lock makes check-and-set atomic against a page firing many requests at once. The window
   // closes itself at `expires` (page.js uses the same clamp plus slack), so a stale record frees the tab.
   const busy = await withStateLock(async () => {
+    if (aborted.delete(bwliteReq)) return 'aborted';
     if (Object.entries(await session.get(null)).some(([k, r]) => k.startsWith('pk:') && r?.tabId === tab.id && r.expires > Date.now())) return true;
     await session.set({ [`pk:${key}`]: { id: bwliteReq, kind, options: o, origin, rpId, tabId: tab.id, documentId,
       expires: Date.now() + Math.min(Math.max(Number(o.timeout) || 300e3, 60e3), 600e3) } });

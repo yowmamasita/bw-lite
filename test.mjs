@@ -349,6 +349,17 @@ await sessionStore.set({ 'b:list': JSON.stringify([{ id: 'b1', name: 'B', userna
 const badTotpFill = await sendRuntime({ bwliteFillKey: 'b:b1' }, { tab: { id: 1 }, url: 'https://two.example/login' });
 assert.equal(badTotpFill.password, 'p', 'bad TOTP does not suppress password fill');
 assert.equal(badTotpFill.code, null, 'bad TOTP is omitted from the clipboard payload');
+{ // a sync that lands while the fill is being prepared
+  const set = localStore.set;
+  localStore.set = async (v) => {
+    localStore.set = set;
+    await sessionStore.set({ 'b:list': JSON.stringify([{ id: 'b1', name: 'B', username: 'b', password: 'newer', uris: ['https://two.example'] }]) });
+    return localStore.set(v);
+  };
+  const page = { tab: { id: 1 }, url: 'https://two.example/login' };
+  assert.equal(await sendRuntime({ bwliteFillKey: 'b:b1' }, page), null, 'a password replaced meanwhile is not filled');
+  assert.equal((await sendRuntime({ bwliteFillKey: 'b:b1' }, page)).password, 'newer');
+}
 await Promise.all([
   sendRuntime({ bwliteUsed: { a: 'b', id: 'b1' } }, {}),
   sendRuntime({ bwliteUsed: { a: 'b', id: 'b2' } }, {}),
@@ -408,6 +419,17 @@ await sessionStore.set({ 'b:list': JSON.stringify([{ id: 'b1', name: 'B', userna
 await sendRuntime({ bwliteSubmit: { username: '', password: 'secret' } }, { tab: { id: 7 }, url: 'https://two.example/login' });
 await tabUpdates[0](7, { status: 'complete' }, { id: 7, url: 'https://two.example/home', status: 'complete' });
 assert.ok(sentTabs.length > before, 'the current-origin login can create a save offer');
+{ // a login in a frame: the page around it may have moved on before the offer was stored, or not at all yet
+  const get = chrome.tabs.get, bars = () => sentTabs.filter(([id, m]) => id === 8 && m.bwliteBar).length;
+  chrome.tabs.get = async (id) => ({ id, url: 'https://two.example/home', status: 'complete' });
+  const submit = (at) => sendRuntime({ bwliteSubmit: { username: 'eve', password: 'pw', href: 'https://two.example/frame' } },
+    { tab: { id: 8, url: at }, frameId: 3, url: 'https://two.example/frame' });
+  await submit('https://two.example/home');
+  assert.equal(bars(), 0, 'nothing moved yet');
+  await submit('https://two.example/login');
+  assert.equal(bars(), 1, 'moved on already');
+  chrome.tabs.get = get;
+}
 const offerKey = sentTabs.at(-1)[1].bwliteBar;
 assert.equal((await sessionStore.get(`save:${offerKey}`))[`save:${offerKey}`].username, 'bob', 'a previous origin username must not leak into the offer');
 assert.equal((await sessionStore.get(`save:${offerKey}`))[`save:${offerKey}`].tabId, 7, 'save offer is tied to its tab');
@@ -489,6 +511,7 @@ function popupElement(tag) {
         else if (child) this.children.push(child);
       }
     }
+    querySelectorAll() { return []; }
     replaceChildren(...children) { this.children = []; this.textContent = ''; this.append(...children); }
     addEventListener(type, fn) { this.listeners[type] = fn; if (type === 'click') this.onclick = fn; }
     remove() { this.removed = true; }
@@ -768,12 +791,12 @@ const inpageSource = await readFile('./inpage.js', 'utf8');
   assert.ok(!sent.some((m) => m.bwliteSubmit), 'no login to offer when there is no username or password');
 }
 { // the save bar goes when its offer expires
-  const timers = [], shown = [];
+  const timers = [], shown = [], dropped = [];
   const node = () => ({ style: {}, append() {}, addEventListener() {}, attachShadow: node, remove() { shown.splice(shown.indexOf(this), 1); } });
   let message;
   const ctx = { HTMLInputElement: class {}, addEventListener() {}, setTimeout: (f, ms) => timers.push([f, ms]),
     document: { activeElement: null, createElement: node, documentElement: { append: (n) => shown.push(n) }, addEventListener() {} },
-    chrome: { runtime: { onMessage: { addListener: (f) => (message = f) } } } };
+    chrome: { runtime: { sendMessage: async (m) => { dropped.push(m); }, onMessage: { addListener: (f) => (message = f) } } } };
   ctx.window = ctx.top = ctx.globalThis = ctx;
   vm.runInNewContext(inpageSource.replaceAll('window !== top', 'false'), ctx);
   message({ bwliteBar: '0'.repeat(36) });
@@ -784,6 +807,7 @@ const inpageSource = await readFile('./inpage.js', 'utf8');
   assert.equal(shown.length, 1, 'an older timer leaves a newer bar alone');
   timers[1][0]();
   assert.equal(shown.length, 0);
+  assert.deepEqual(dropped.map((m) => m.bwliteSaveDrop), ['1'.repeat(36)], 'and its password is forgotten');
 }
 assert.equal(inpageSource.includes('popup.html#save='), false, 'the page bar cannot frame the extension popup');
 assert.equal(inpageSource.includes('attachShadow({ mode: \'closed\' })'), true, 'the save token stays in a closed extension bar');

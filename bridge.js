@@ -43,7 +43,11 @@ const send = (m, id) => {
 
 addEventListener('message', (e) => {
   if (e.source !== window || !e.data) return;
-  const { bwliteReq: id, kind } = e.data;
+  const { bwliteReq: id, kind, bwliteAbort: aborted } = e.data;
+  if (idOf(aborted)) {
+    try { chrome.runtime.sendMessage({ bwliteAbort: aborted }).catch(() => {}); } catch {}
+    return;
+  }
   if (!idOf(id)) return;
   const o = options(kind, e.data.options);
   if (!o) return send({ bwliteRes: id, fallback: true }, id);
