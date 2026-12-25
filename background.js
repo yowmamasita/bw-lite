@@ -192,7 +192,7 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
   const named = !!username;
   if (!prev?.offer || more) username ||= prev?.username || '';
   const v = await vault();
-  if (!v.open || v.neverSave.includes(new URL(url).hostname)) return session.remove(key);
+  if (!v.open || v.neverSave.includes(new URL(url).hostname)) return session.set({ [key]: { at: now, username: '', url, origin, unsure: true, sent: true } });
   const logins = forSite(v, url);
   const lower = username.toLowerCase();
   // A change-password form names its login by the old password. Without that or a username it could be any login's.

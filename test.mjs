@@ -589,12 +589,13 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
     ['masked code at an address the login is not for', [{ ...A, m: [3], uris: ['https://two.example/login'] }], [send('alice', 'pw-a'), next, send('alice', '123456', { on: '/verify' })], none],
     ['masked code on another address of the site', [{ ...A, m: [1] }], [send('alice', 'pw-a'), next, send('alice', '123456', { on: 'verify.' })], none],
     ['masked code on another address, after a filled password', [{ ...A, m: [1] }], [send('alice', 'pw-a', { unsure: true }), next, send('alice', '123456', { on: 'verify.' })], none],
+    ['masked code on another address, after Never', [], [send('alice', 'x', { on: 'never' }), next, send('alice', '123456', { on: 'verify.' })], none],
     ['a long recovery code', [A], [send('alice', 'pw-a'), next, send('alice', '123456789012')], none],
     ['a PIN typed on after a click on Show', [{ ...A, password: '1234' }], [send('alice', '98'), send('alice', '9876')], update('A', '9876')],
     ['a PIN for a PIN', [{ ...A, password: '1234' }], [send('alice', '9876')], update('A', '9876')],
     ['a new PIN', [], [send('carol', '9876')], add('carol', '9876')],
   ];
-  await localStore.set({ accounts: [{ id: 'm', label: 'M' }] });
+  await localStore.set({ accounts: [{ id: 'm', label: 'M' }], neverSave: ['never.two.example'] });
   const tab = { tab: { id: 13 }, frameId: 0, url: 'https://two.example/login' };
   const moved = () => tabUpdates[0](13, { status: 'complete' }, { id: 13, url: 'https://two.example/next', status: 'complete' });
   const offers = () => [...sessionStore.data].filter(([k]) => k.startsWith('save:')).map(([, r]) => r);
@@ -607,7 +608,7 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
     for (const step of steps) {
       if (step === next) await moved();
       else if (step === wait) await sessionStore.set({ 'pending:13': { ...sessionStore.data.get('pending:13'), at: Date.now() - 61e3 } });
-      else await sendRuntime({ bwliteSubmit: step }, { ...tab, url: step.on === 'verify.' ? 'https://verify.two.example/' : `https://two.example${step.on || '/login'}` });
+      else await sendRuntime({ bwliteSubmit: step }, { ...tab, url: ['verify.', 'never'].includes(step.on) ? `https://${step.on.replace('.', '')}.two.example/` : `https://two.example${step.on || '/login'}` });
     }
     await moved();
     const all = offers().map((o) => `${o.kind} ${o.kind === 'add' ? o.username : o.choices.map((c) => c.id)} ${o.password}`);

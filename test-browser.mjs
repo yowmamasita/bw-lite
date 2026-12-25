@@ -125,6 +125,10 @@ const PAGES = {
   '/chosenshow': `<form method=post action=/welcome><input name=username value=m1 readonly><input id=pw type=password name=password><button type=button id=show onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;pw.replaceWith(n)">Show</button><button id=go>Sign in</button></form>`,
   '/showold': `<form method=post action=/welcome><input id=user name=username><input id=old type=password name=current><button type=button id=show onclick="const n=old.cloneNode();n.type='text';n.value=old.value;old.replaceWith(n)">Show</button><input id=pw type=password name=password><button id=go>Change</button></form>`,
   '/bare': `<div id=box><input type=password><button id=go onclick="history.pushState(0,'','/back');box.innerHTML='<input autocomplete=username>'">Next</button></div>`,
+  '/credential': `<div id=box><input type=password name=credential id=c><button id=go onclick="box.innerHTML='<input name=credential id=c autocomplete=username value=me>'">Back</button></div>`,
+  '/hiddenplain': `<form method=post action=/welcome><input type=hidden name=username value=bob@fixed><input type=password id=old><input type=password id=pw><button id=go>Change</button></form>`,
+  '/signupcode': `<form method=post action=/welcome><input id=mail type=email name=email><input id=code name=email_otp><input id=pw type=password name=password><button id=go>Sign up</button></form>`,
+  '/autosubmit': `<form method=post action=/welcome><input name=username value=m1 readonly><input id=pw type=password name=password oninput="this.form.requestSubmit()"></form>`,
   '/company2': `<form method=post action=/welcome><input id=company name=login_company><input id=acct name=kunde><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
   '/recovery': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.type='text';pw.name='recovery_code';pw.value='';this.id='verify'">Next</button>`,
   '/swap2': `<form method=post action=/welcome><input id=user type=email name=email><input id=pw type=password name=user[password]><button type=button id=show onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;pw.replaceWith(n)">Show</button><button id=go>Sign in</button></form>`,
@@ -872,7 +876,7 @@ for (const page of ['/company', '/company2', '/tenant']) test(`a company field b
   await p.close();
 }, 'Chrome');
 
-for (const page of ['/fixed', '/disabled', '/hiddenname', '/namelast']) test(`a change-password form for someone else updates nobody: ${page.slice(1)}`, async () => {
+for (const page of ['/fixed', '/disabled', '/hiddenname', '/namelast', '/hiddenplain']) test(`a change-password form for someone else updates nobody: ${page.slice(1)}`, async () => {
   const p = await visit(url('multi', page)); // names bob@fixed; the old password is m1's
   for (const [id, v] of [['#old', 'pw-m1'], ['#pw', 'pw-new']]) { await p.click(id); await p.type(v); }
   await p.press('Escape');
@@ -938,6 +942,88 @@ test('a username step after a nameless password field gets the username', async 
   assert.ok(!['', 'b', 'pw-ben'].includes(await value(p, 'input')));
   await p.close();
 }, 'Chrome');
+
+test('a username field that takes the place of a password field does not get the password', async () => {
+  const p = await visit(url('site', '/credential'));
+  await p.click('#c');
+  await p.press('Escape');
+  await p.click('#go');
+  const popup = await toolbarPopup(p);
+  await button(popup, 'Fill');
+  await gone(popup);
+  assert.ok(!['', 'me', 'pw-ben'].includes(await value(p, '#c')));
+  await p.close();
+}, 'Chrome');
+
+test('a page that submits as soon as it is filled gets no offer', async () => {
+  const p = await visit(url('multi', '/autosubmit'));
+  const popup = await toolbarPopup(p);
+  await button(popup, 'Fill', await popup.eval(() => [...document.querySelectorAll('.row')].findIndex((r) => r.textContent.includes('m2'))));
+  await waitAt(p, '/welcome');
+  await sleep(300);
+  assert.equal(await has(p, 'bwlite-save'), false);
+  await p.close();
+}, 'Chrome');
+
+test('Fill puts the old password into its field, also when that was shown', async () => {
+  const p = await visit(url('site', '/showold'));
+  await p.click('#old'); await p.type('x');
+  await p.press('Escape');
+  await p.click('#show');
+  const popup = await toolbarPopup(p);
+  await button(popup, 'Fill');
+  await gone(popup);
+  assert.deepEqual([await value(p, '#old'), await value(p, '#pw')], ['pw-ben', '']);
+  await p.close();
+}, 'Chrome');
+
+test('a password that was shown and then cleared is not offered', async () => {
+  const p = await visit(url('step', '/swap'));
+  await p.click('#user'); await p.type('swap@step.example');
+  await p.click('#pw'); await p.type('draft');
+  await p.press('Escape');
+  await p.click('#show');
+  await p.eval(() => { document.getElementById('pw').value = ''; });
+  await p.click('#go');
+  await waitAt(p, '/welcome');
+  await sleep(300);
+  assert.equal(await has(p, 'bwlite-save'), false);
+  await p.close();
+});
+
+test('a sign-up form with a mailed code: the email is the username', async () => {
+  const p = await visit(url('step', '/signupcode'));
+  for (const [id, v] of [['#mail', 'eve@code.example'], ['#code', 'AB12CD'], ['#pw', 'pw-code']]) { await p.click(id); await p.type(v); }
+  await p.press('Escape');
+  await p.click('#go');
+  await waitAt(p, '/welcome');
+  await bar(p);
+  const w = await reviewSave(p);
+  await shows(w, 'Save the login for eve@code.example?');
+  await button(w, 'Not now');
+  await gone(w);
+  await p.close();
+});
+
+test('an update names the login that is left when the first one is gone', async () => {
+  const p = await visit(url('multi', '/login'));
+  await submitLogin(p, 'm1', 'pw-other');
+  await waitAt(p, '/welcome');
+  await bar(p);
+  const s = await popupTab();
+  await s.eval(async () => { // as for two logins with one old password, the first in a vault that was removed
+    const all = await chrome.storage.session.get(null), [k, o] = Object.entries(all).find(([x]) => x.startsWith('save:'));
+    const [list, items] = Object.entries(all).filter(([x]) => x.endsWith(':list')).map(([x, v]) => [x, JSON.parse(v)]).find(([, v]) => v.some((i) => i.username === 'm2'));
+    const m2 = items.find((i) => i.username === 'm2'), a = list.slice(0, -5);
+    await chrome.storage.session.set({ [k]: { ...o, choices: [{ ...o.choices[0], a: 'removed' }, { a, id: m2.id, name: m2.name, username: 'm2', uris: m2.uris, rev: m2.rev }] } });
+  });
+  await p.front();
+  const w = await reviewSave(p);
+  await shows(w, 'Update the password for m2?');
+  await button(w, 'Not now');
+  await gone(w);
+  await p.close(); await s.close();
+});
 
 test('a shown and corrected password field is filled as one', async () => {
   const p = await visit(url('site', '/swapstep'));

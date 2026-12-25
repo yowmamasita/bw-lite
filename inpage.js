@@ -38,17 +38,19 @@ if (!globalThis.bwliteFill) {
     const isName = (i) => i.type === 'email' || /user|mail|login/i.test(i.autocomplete + i.name + i.id);
     let fields = all.filter(isPassword);
     // "show password" may put another field in its place: with the text sent at that click, or more
-    const revealed = all.filter((i) => i.type === 'text' && !isCode(i) && !fields.includes(i)), replaced = (i) => secrets.has(field(i));
+    const revealed = all.filter((i) => i.type === 'text' && !isCode(i) && !fields.includes(i)), replaced = (i) => secrets.has(field(i)) && i.type !== 'email' && i.getAttribute('autocomplete') !== 'username';
     if (!fields.length && sent) fields = revealed.filter((i) => i.value.startsWith(sent) && (replaced(i) || !isName(i))).slice(0, 1);
-    const swapped = revealed.find((i) => i.value && !fields.includes(i) && replaced(i)); // the same field with other text: a correction or something else
-    const pw = fields[0] || swapped;
+    const swapped = revealed.find((i) => !fields.includes(i) && replaced(i)); // the same field with other text: a correction or something else
+    const pw = all.find((i) => i === swapped || fields.includes(i));
     const texts = (pw ? all.slice(0, all.indexOf(pw)) : all).filter((i) => ['text', 'email', 'tel', reading && 'hidden'].includes(i.type) && !fields.includes(i) && i !== swapped
       && !(isCode(i) && (/one-time-code/i.test(i.getAttribute('autocomplete')) || !/user|mail/i.test(i.name + i.id))));
     const named = texts.find(isName);
     // the last one before the password, but a display name is not the username where another field clearly is
     const marked = (i) => i.getAttribute('autocomplete') === 'username', clear = (i) => i.type === 'email' || /mail|username|userid/i.test(i.autocomplete + i.name + i.id);
     const likely = (i) => [i.name, i.id].some((n) => /(^|[^a-z])(user|login|account)\]?$/i.test(n));
-    const user = pw ? texts.findLast(marked) || (reading && all.find((i) => marked(i) && i.value)) || texts.findLast(clear) || texts.findLast(likely) || texts.at(-1) : named || (loose && texts.length === 1 ? texts[0] : undefined);
+    const last = (test) => texts.findLast((i) => test(i) && !isCode(i)); // a code only where there is nothing else
+    const user = pw ? last(marked) || (reading && all.find((i) => marked(i) && i.value)) || last(clear) || last(likely) || last(() => true) || texts.at(-1)
+      || (reading && [...root.querySelectorAll('input[type=hidden]')].find((i) => i.value && /^(user(name)?|login|e?mail)$/i.test(i.name))) || undefined : named || (loose && texts.length === 1 ? texts[0] : undefined);
     return { fields, swapped, user, pw, guess: !pw && user !== named };
   };
 
@@ -68,7 +70,7 @@ if (!globalThis.bwliteFill) {
       filled = true;
     };
     for (const [i, v] of [[user, username], [pw, password]]) {
-      if (i && v) (set(i, v), ours.set(i, v), i === pw && fromVault.add(v));
+      if (i && v) (i === pw && fromVault.add(v), set(i, v), ours.set(i, v)); // first: the page may submit at once
       else if (i?.value && ours.get(i) === i.value) set(i, ''); // from another login, filled before: never mix the two
     }
     if (code) navigator.clipboard?.writeText(code).catch(() => {});

@@ -1037,7 +1037,7 @@ function saveView() {
   }, 'Never');
   render(
     h('div', { className: 'bar' }, h('span', { className: 'brand' }, 'BW Lite')),
-    h('p', {}, kind === 'add' ? `Save the login${username ? ` for ${username}` : ''}?` : `Update the password for ${new Set(choices.map((c) => c.username)).size > 1 ? 'which login' : username || 'this login'}?`),
+    h('p', {}, kind === 'add' ? `Save the login${username ? ` for ${username}` : ''}?` : `Update the password for ${new Set(choices.map((c) => c.username)).size > 1 ? 'which login' : (choices.length ? choices[0].username : username) || 'this login'}?`),
     choices.length === 1 && h('p', { className: 'muted' }, label(choices[0])), which && field('Login', which),
     h('div', { className: 'inline' }, target, save, never, h('button', { onclick: close }, 'Not now')), err);
 }
