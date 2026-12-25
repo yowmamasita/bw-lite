@@ -12,13 +12,17 @@ if (!globalThis.bwliteFill) {
   // loose: with no password field, fall back to the only text field (the username step of a two-step login).
   // user is an input or undefined, never false: `false?.value` is undefined, so capture()'s .trim() would throw.
   // ponytail: fields inside shadow DOM aren't seen.
-  const shown = new WeakSet(); // password fields, so one switched to text by a "show password" button still counts
+  // Password fields, so one switched to text by a "show password" button still counts. A page may also reuse the element
+  // for something else (the code of the next step), which changes more than its type.
+  const passwords = new WeakMap();
+  const identity = (i) => [i.name, i.id, i.autocomplete, i.inputMode, i.maxLength, i.placeholder].join('\n');
+  const isPassword = (i) => i.type === 'password' || passwords.get(i) === identity(i);
   const loginFields = (loose) => {
     const root = document.activeElement?.closest('form') || document;
     const all = [...root.querySelectorAll('input')].filter(visible);
-    for (const i of all) if (i.type === 'password') shown.add(i);
-    const pw = all.find((i) => shown.has(i));
-    const texts = (pw ? all.slice(0, all.indexOf(pw)) : all).filter((i) => ['text', 'email', 'tel'].includes(i.type) && !shown.has(i));
+    for (const i of all) if (i.type === 'password') passwords.set(i, identity(i));
+    const pw = all.find(isPassword);
+    const texts = (pw ? all.slice(0, all.indexOf(pw)) : all).filter((i) => ['text', 'email', 'tel'].includes(i.type) && !isPassword(i));
     const user = pw ? texts.at(-1) : texts.find((i) => i.type === 'email' || /user|email|login/i.test(i.autocomplete + i.name + i.id)) || (loose && texts.length === 1 ? texts[0] : undefined);
     return { all, user, pw };
   };
@@ -99,10 +103,10 @@ if (!globalThis.bwliteFill) {
   // --- logins being submitted: background.js offers to save them after the page navigates
   function capture() {
     const { all, user } = loginFields(true);
-    const pws = all.filter((i) => shown.has(i) && i.value);
+    const pws = all.filter((i) => isPassword(i) && i.value);
     const username = user?.value.trim() || '';
     // no password yet: the username step of a two-step login, remembered for the password step
-    if (pws.length || username) chrome.runtime.sendMessage({ bwliteSubmit: { username, password: pws.at(-1)?.value || '' } }).catch(() => {});
+    if (pws.length || username) chrome.runtime.sendMessage({ bwliteSubmit: { username, password: pws.at(-1)?.value || '', href: location.href } }).catch(() => {});
   }
   document.addEventListener('submit', capture, true);
   document.addEventListener('keydown', (e) => e.key === 'Enter' && e.target instanceof HTMLInputElement && capture(), true);
@@ -145,6 +149,8 @@ if (!globalThis.bwliteFill) {
     button(box, '×', (e) => e.isTrusted && removeBar()).title = 'Dismiss';
     root.append(box);
     document.documentElement.append(bar);
+    const shownBar = bar;
+    setTimeout(() => bar === shownBar && removeBar(), 60e3); // the offer itself expires then
   };
   chrome.runtime.onMessage.addListener((m) => {
     if (typeof m?.bwliteBar !== 'string' || !/^[0-9a-f-]{20,100}$/.test(m.bwliteBar) || window !== top) return;

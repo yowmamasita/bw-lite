@@ -94,6 +94,7 @@ const PAGES = {
   '/step1': `<form method=post action=/step2><input id=user type=email name=email><button id=go>Next</button></form>`,
   '/step2': `<form method=post action=/welcome><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
   '/show': `<form method=post action=/welcome><input id=user name=username><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><button id=go>Sign in</button></form>`,
+  '/reuse': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.type='text';pw.name='otp';pw.value='';this.id='verify'">Next</button>`,
   '/spa': `<div id=app><input id=user name=username><input id=pw type=password><button id=go onclick="history.pushState(0,'','/home');app.remove()">Sign in</button></div>`,
   '/change': `<form method=post action=/welcome><input type=password id=old><input type=password id=pw autocomplete=new-password><input type=password id=again><button id=go>Change</button></form>`,
   '/honeypot': `<form><input name=username id=user><input name=email style="position:absolute;left:-9999px" id=trap><input name=x tabindex=-1 id=trap2><input type=password id=pw></form>`,
@@ -435,6 +436,7 @@ test('toolbar popup: Enter fills, the badge counts, the last used login leads', 
   await shows(popup, '2 logins for multi.example');
   await button(popup, 'Fill', 1); // the second vault's
   await until('the fill', async () => (await value(p, '#pw')) === 'pw-m2');
+  await gone(popup);
   popup = await toolbarPopup(p);
   await popup.eval(() => document.getElementById('search').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })));
   await gone(popup);
@@ -584,6 +586,31 @@ test('a single-page login is offered, and Never is remembered', async () => {
   await q.close();
 });
 
+test('a password field reused for a code is not a password', async () => {
+  const p = await visit(url('step', '/reuse'));
+  await submitLogin(p, 'otp-user', 'pw-real');
+  await p.click('#pw'); await p.type('123123');
+  await p.click('#verify');
+  await sleep(200);
+  const s = await popupTab();
+  const pending = Object.entries(await storage(s, 'session')).filter(([k]) => k.startsWith('pending:')).map(([, v]) => v);
+  assert.ok(!JSON.stringify(pending).includes('123123'), JSON.stringify(pending));
+  await s.close();
+  await p.close();
+});
+
+test('showing the password in a frame offers nothing yet', async () => {
+  const p = await visit(url('show', `/frames?other=${encodeURIComponent(url('show', '/show'))}`));
+  await until('the frame', () => p.eval(() => !!document.getElementById('b').contentDocument?.getElementById('show')));
+  const at = (s) => p.eval((x) => { const f = document.getElementById('b').getBoundingClientRect(), r = document.getElementById('b').contentDocument.querySelector(x).getBoundingClientRect(); return [f.left + r.left + r.width / 2, f.top + r.top + r.height / 2]; }, s);
+  await p.click(null, await at('#pw')); await p.type('half');
+  await p.press('Escape');
+  await p.click(null, await at('#show'));
+  await sleep(300);
+  assert.equal(await has(p, 'bwlite-save'), false);
+  await p.close();
+});
+
 test('the save bar can be dismissed', async () => {
   const p = await visit(url('never'));
   await submitLogin(p, 'x', 'y');
@@ -654,6 +681,39 @@ test('passkey: cancel, closing the window, an excluded one and a second request'
   await shows(w, 'already in BW Lite');
   await button(w, 'Cancel');
   await answer(p);
+  await p.close();
+});
+
+test('passkey: a window closed before it has started still cancels', async () => {
+  const p = await visit(url('pk', '/plain'));
+  for (let i = 0; i < 4; i++) {
+    const before = new Set((await b.pages()).map((t) => t.targetId));
+    await start(p, GET);
+    const t = await until('the window', async () => (await b.pages()).find((x) => !before.has(x.targetId)));
+    await sleep(i * 15);
+    await until('it to close', async () => { // Firefox ignores this for a window that is still being made
+      if (!(await b.pages()).some((x) => x.targetId === t.targetId)) return true;
+      await (await b.attach(t)).close();
+    });
+    assert.equal((await answer(p)).error, 'NotAllowedError');
+    await sleep(100);
+  }
+  await p.close();
+});
+
+test('passkey: a sync at the same moment does not send the request to the browser', async () => {
+  const s = await popupTab(), p = await visit(url('pk', '/plain'));
+  await s.eval(() => { navigator.locks.request('bwlite:state', () => new Promise((r) => { window.release = r; })); });
+  await sleep(50);
+  const w = await nextWindow('#pk=', async () => {
+    await start(p, GET);
+    await sleep(100);
+    await s.eval(async () => { await chrome.storage.local.set({ touched: 1 }); window.release(); });
+  });
+  await button(w, 'Cancel');
+  await answer(p);
+  await s.eval(() => chrome.storage.local.remove('touched'));
+  await s.close();
   await p.close();
 });
 
@@ -802,6 +862,48 @@ test('sync: failures are shown, and a slow one never undoes an edit', async () =
   await p.close();
 });
 
+test('sync: another window\'s save survives it, and it leaves an open form alone', async () => {
+  const p = await popupTab(), q = await popupTab();
+  let release, holding = true;
+  const held = new Promise((r) => (release = r));
+  server.delay = (path) => path === '/api/sync' && holding && held;
+  await button(p, 'sync');
+  await until('the sync to start', async () => server.log.at(-1) === 'GET /api/sync');
+  await q.eval(() => { const x = document.getElementById('search'); x.value = 'steam'; x.dispatchEvent(new Event('input')); });
+  await button(q, 'edit');
+  await shows(q, 'Edit login');
+  await form(q, { Username: 'gamer4' });
+  await button(q, 'Save');
+  await shows(q, 'gamer4');
+  await button(p, 'new');
+  await form(p, { Name: 'half typed' });
+  holding = false;
+  release();
+  await sleep(500);
+  server.delay = null;
+  assert.equal(await p.eval(() => [...document.querySelectorAll('input')][0].value), 'half typed');
+  const lists = Object.entries(await storage(p, 'session')).filter(([k]) => k.endsWith(':list')).flatMap(([, v]) => JSON.parse(v));
+  assert.ok(lists.some((i) => i.username === 'gamer4'), 'the other window\'s save is still there');
+  await p.close(); await q.close();
+});
+
+test('a re-prompt login whose code cannot be made says so', async () => {
+  const c = [...ben.ciphers.values()].find((x) => x.login.totp && !x.reprompt && x.login.uris.length === 1 && x.name);
+  const id = await addCipher(ben, { name: 'Odd', username: 'odd', totp: 'steam://JBSWY3DP', uris: [], reprompt: 1 });
+  assert.ok(c);
+  const p = await popupTab();
+  const n = server.log.length;
+  await button(p, 'sync');
+  await until('the sync', async () => server.log.length > n + 1 && await p.eval(() => document.getElementById('sync')?.textContent === 'sync'));
+  await p.eval(() => { const q = document.getElementById('search'); q.value = 'odd'; q.dispatchEvent(new Event('input')); });
+  await button(p, 'TOTP');
+  await form(p, { 'Master password': 'master one' });
+  await button(p, 'Continue');
+  await shows(p, 'Bad TOTP secret');
+  ben.ciphers.delete(id);
+  await p.close();
+});
+
 test('vaults: rename, reorder, theme', async () => {
   const p = await popupTab();
   await button(p, 'day');
@@ -913,6 +1015,24 @@ test('a new device code is asked for', async () => {
   await p.close();
 });
 
+test('equivalent domains count right after unlocking', async () => {
+  const s = await popupTab();
+  await button(s, 'lock');
+  await shows(s, 'Locked:');
+  await s.close();
+  const p = await visit(url('other'));
+  const popup = await toolbarPopup(p);
+  await form(popup, { 'Master password': 'master one' });
+  await button(popup, 'Unlock');
+  await shows(popup, '1 login for other.example');
+  await button(popup, '1 locked');
+  await form(popup, { 'Master password': 'master two' });
+  await button(popup, 'Unlock');
+  await until('both open', async () => !/\d locked/.test(await text(popup)) && await has(popup, '#search'));
+  await popup.close();
+  await p.close();
+}, 'Chrome');
+
 test('damaged caches are rebuilt', async () => {
   let p = await popupTab();
   await p.eval(async () => {
@@ -940,8 +1060,7 @@ test('Ctrl+S syncs; Show and note buttons work', async () => {
   await sync(p);
   const n = server.log.length;
   await p.eval(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true, cancelable: true })));
-  await until('the sync', async () => server.log.length > n);
-  await sleep(100);
+  await until('the sync', async () => server.log.length > n && await p.eval(() => document.getElementById('sync')?.textContent === 'sync'));
   ben.ciphers.get([...ben.ciphers.values()].find((c) => c.login.totp && c.revisionDate).id).notes = await bw.encrypt('remember this', ben.key);
   for (const c of ben.ciphers.values()) if (c.notes) c.revisionDate = revision();
   await sync(p);
@@ -992,6 +1111,25 @@ test('passkey: into an existing login, from a subdomain, and never for a foreign
   await sleep(300);
   assert.equal((await b.pages()).length, before, 'no window: the browser answers these');
   await p.close();
+});
+
+test('passkey: two windows for one login do not replace each other\'s passkey', async () => {
+  await addCipher(ben, { name: 'Twice', username: 'twice', password: 'x', uris: ['https://multi.example'] });
+  const s = await popupTab();
+  await sync(s);
+  await s.close();
+  const p = await visit(url('multi', '/plain')), q = await visit(url('multi', '/plain'));
+  const w1 = await nextWindow('#pk=', () => start(p, CREATE)), w2 = await nextWindow('#pk=', () => start(q, CREATE));
+  const here = async (w) => button(w, 'Save here', await w.eval(() => [...document.querySelectorAll('.row')].findIndex((x) => x.textContent.includes('twice'))));
+  await here(w1);
+  const first = await answer(p);
+  await here(w2);
+  await shows(w2, 'has a passkey by now');
+  await button(w2, 'Cancel');
+  await answer(q);
+  const kept = (await decrypted(ben)).find((i) => i.username === 'twice').passkeys[0];
+  assert.equal(bw.b64u(bw.credIdBytes(kept.credentialId)), first.id);
+  await p.close(); await q.close();
 });
 
 test('passkey: "Use device or security key" hands over to the browser', async () => {

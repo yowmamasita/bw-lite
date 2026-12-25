@@ -309,7 +309,7 @@ globalThis.chrome = {
     sendMessage: async (...args) => sentTabs.push(args),
     onUpdated: { addListener: (fn) => tabUpdates.push(fn) }, onRemoved: { addListener: () => {} },
   },
-  windows: { create: async (o) => ({ id: createdWindows.push(o) }), update: async () => {}, onRemoved: { addListener: (fn) => (windowClosed = fn) } },
+  windows: { create: async (o) => ({ id: createdWindows.push(o) }), update: async () => {}, get: async () => ({}), onRemoved: { addListener: (fn) => (windowClosed = fn) } },
   runtime: { onMessage: { addListener: (fn) => runtimeListeners.push(fn) } },
   scripting: { executeScript: async () => [] },
 };
@@ -766,6 +766,24 @@ const inpageSource = await readFile('./inpage.js', 'utf8');
     for (const f of on.click) assert.doesNotThrow(() => f({ isTrusted: true, target: button }), 'a click on a page without login fields');
   }
   assert.ok(!sent.some((m) => m.bwliteSubmit), 'no login to offer when there is no username or password');
+}
+{ // the save bar goes when its offer expires
+  const timers = [], shown = [];
+  const node = () => ({ style: {}, append() {}, addEventListener() {}, attachShadow: node, remove() { shown.splice(shown.indexOf(this), 1); } });
+  let message;
+  const ctx = { HTMLInputElement: class {}, addEventListener() {}, setTimeout: (f, ms) => timers.push([f, ms]),
+    document: { activeElement: null, createElement: node, documentElement: { append: (n) => shown.push(n) }, addEventListener() {} },
+    chrome: { runtime: { onMessage: { addListener: (f) => (message = f) } } } };
+  ctx.window = ctx.top = ctx.globalThis = ctx;
+  vm.runInNewContext(inpageSource.replaceAll('window !== top', 'false'), ctx);
+  message({ bwliteBar: '0'.repeat(36) });
+  message({ bwliteBar: '1'.repeat(36) });
+  assert.equal(shown.length, 1);
+  assert.deepEqual(timers.map(([, ms]) => ms), [60e3, 60e3]);
+  timers[0][0]();
+  assert.equal(shown.length, 1, 'an older timer leaves a newer bar alone');
+  timers[1][0]();
+  assert.equal(shown.length, 0);
 }
 assert.equal(inpageSource.includes('popup.html#save='), false, 'the page bar cannot frame the extension popup');
 assert.equal(inpageSource.includes('attachShadow({ mode: \'closed\' })'), true, 'the save token stays in a closed extension bar');

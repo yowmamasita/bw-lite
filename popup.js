@@ -196,7 +196,6 @@ async function start() {
   if (!accounts.length) return loginView();
   if (!unlocked().length) return unlockView();
   const problems = await loadVaults(s);
-  await loadEquiv();
   vaultView();
   if (problems) status(problems);
   if (!mode) refreshStale();
@@ -262,6 +261,7 @@ async function loadVaults(s = {}) {
   const todo = unlocked().filter((a) => !lists[a.id]);
   const res = await Promise.allSettled(todo.map((a) => accountTask(a, () => loadAccount(a, s)).then((r) => r === 'sync' && syncAccount(a))));
   merge();
+  await loadEquiv();
   return failures(todo, res);
 }
 
@@ -303,13 +303,15 @@ const failures = (todo, res) =>
 
 // Sync button / Ctrl+S, refreshStale() on open, and an account with no local data yet. Unchanged items aren't decrypted again.
 // The download runs outside the state lock so background.js (autofill, badge) isn't blocked while it waits on the network.
-let writes = 0; // logins saved or deleted here
+// Marks a login saved or deleted in any window; a sync that began before it is out of date.
+const wrote = (a) => session.set({ [`${a.id}:writes`]: newId() });
 const syncAccount = async (a) => {
   if (acct(a.id) !== a || !keys[a.id]) return;
-  const before = writes;
+  const name = `${a.id}:writes`, before = (await session.get(name))[name];
   const sync = await bw.api(sess(a), '/sync');
-  if (writes !== before) return syncAccount(a); // this answer may predate the save and would undo it here
-  return accountTask(a, () => syncAccountNow(a, sync));
+  // an answer that may predate a save would undo it here: ask again
+  const res = await accountTask(a, async () => ((await session.get(name))[name] === before ? syncAccountNow(a, sync) : 'again'));
+  return res === 'again' ? syncAccount(a) : res;
 };
 async function syncAccountNow(a, sync) {
   const p = `${a.id}:`;
@@ -334,10 +336,11 @@ async function syncAccountNow(a, sync) {
 
 // Opening or unlocking the popup syncs vaults last synced over 5 minutes ago, in the background, so a change made in another
 // client (a new TOTP secret, a changed password) shows up without pressing sync.
-async function refreshStale() {
-  const stale = unlocked().filter((a) => Date.now() - (a.lastSync || 0) > 5 * 60e3);
-  if (!stale.length) return;
-  const res = await Promise.allSettled(stale.map(syncAccount));
+const refreshStale = () => syncAccounts(unlocked().filter((a) => Date.now() - (a.lastSync || 0) > 5 * 60e3));
+const syncAll = () => syncAccounts(unlocked());
+async function syncAccounts(todo) {
+  if (!todo.length) return;
+  const res = await Promise.allSettled(todo.map(syncAccount));
   merge();
   const q = document.getElementById('search');
   if (!q) return; // an edit form or another view is open; it picks up the new data when it returns to the list
@@ -345,17 +348,8 @@ async function refreshStale() {
   vaultView();
   const fresh = document.getElementById('search');
   if (focused) (fresh.focus(), fresh.setSelectionRange?.(at, at));
-  const problems = failures(stale, res);
-  if (problems) status(problems);
-}
-
-async function syncAll() {
-  const todo = unlocked();
-  const res = await Promise.allSettled(todo.map(syncAccount));
-  merge();
-  vaultView();
   const problems = failures(todo, res);
-  if (problems) status(problems); // vaultView() replaced the element run() would write to
+  if (problems) status(problems);
 }
 
 function loginView() {
@@ -483,7 +477,7 @@ async function removeAccount(a) {
     try {
       await local.remove([`${p}index`, `${p}index2`, `${p}index3`, `${p}index4`, `${p}eq`, `${p}ids`, `${p}profile`, ...ids.map((id) => `${p}c:${id}`)]);
     } finally {
-      await session.remove([`${p}key`, `${p}list`]);
+      await session.remove([`${p}key`, `${p}list`, `${p}writes`]);
     }
     const { used = {} } = await local.get('used');
     await local.set({ used: Object.fromEntries(Object.entries(used || {}).filter(([k]) => !k.startsWith(`${a.id}:`))) });
@@ -551,7 +545,7 @@ function repromptView(i, next) {
         const k = a && keys[a.id] && await bw.unlock(pw.value, a.email, a.kdf, a.protectedKey);
         if (!k || !keys[a.id] || bw.b64(k) !== bw.b64(keys[a.id])) throw new Error('Wrong master password');
         vaultView();
-        await next();
+        await next().catch((e) => status(e?.message || String(e))); // this form is gone by now
       });
     },
   }, field(`Master password for ${i.name || 'this login'}`, pw), h('div', { className: 'inline' }, btn, h('button', { type: 'button', onclick: vaultView }, 'Cancel')), err);
@@ -575,7 +569,7 @@ async function deleteItem(item) {
   const a = acct(item.a);
   if (!a || !keys[a.id]) return;
   await bw.deleteCipher(sess(a), item.id); // outside the lock, like syncAccount
-  writes++;
+  await wrote(a);
   await accountTask(a, async () => {
     if (acct(a.id) !== a || !keys[a.id]) return;
     const p = `${a.id}:`;
@@ -604,7 +598,7 @@ async function saveItem(a, item, value, authorize = async () => true) {
     if (/\(409\)|out of date/i.test(e?.message || '')) throw new Error('Login changed elsewhere; sync and try again');
     throw e;
   }
-  writes++;
+  await wrote(a);
   await accountTask(a, async () => {
     if (!await authorize()) return;
     const sessionKey = await session.get(`${a.id}:key`);
@@ -866,7 +860,7 @@ async function fitWindow() {
 // ponytail: user verification is the unlocked vault plus this click, and the master password for a re-prompt login.
 function passkeyView() {
   const { kind, rpId, origin, options: o } = pk;
-  const err = h('p', { className: 'err' });
+  const err = h('p', { id: 'status', className: 'err' });
   const multi = unlocked().length > 1;
   const pkRow = (text, sub, btn) => h('div', { className: 'row' },
     h('div', { className: 'info' }, h('b', { title: text }, text), sub && h('small', {}, sub)), h('div', { className: 'actions' }, btn));
@@ -912,6 +906,7 @@ function passkeyView() {
   if (mine.some((m) => exclude.has(m.id))) return show('Save passkey', 'This site\'s passkey is already in BW Lite.', []);
   const save = async (a, item) => {
     if (!a || !await authorized(a)) return answer(CANCEL);
+    if (item?.passkeys) throw new Error('This login has a passkey by now; save this one as a new login'); // saved from another window
     const { passkey, result } = await bw.passkeyCreate(o, origin, rpId);
     if (!await authorized(a)) return answer(CANCEL);
     const v = item ? { ...item, passkey }
