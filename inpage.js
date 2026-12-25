@@ -28,21 +28,23 @@ if (!globalThis.bwliteFill) {
   // Other digits in an unmasked field that already sent a password: a second PIN or the next step's code, nobody can tell.
   // (Longer ones are the same PIN, sent early by the click on "show password".)
   const unclear = (i) => i.type === 'text' && submitted.has(i) && !i.value.startsWith(submitted.get(i)) && /^\d{4,10}$/.test(i.value);
-  let sent = ''; // the last password sent from this page
+  let sent = '', sentFrom; // the last password sent from this page, and its field
   const loginFields = (loose, reading) => {
     const root = document.activeElement?.closest('form') || document;
     const all = [...root.querySelectorAll('input')].filter((i) => visible(i, reading));
     for (const i of all) if (i.type === 'password') passwords.set(i, identity(i));
     const isName = (i) => i.type === 'email' || /user|mail|login/i.test(i.autocomplete + i.name + i.id);
     let fields = all.filter(isPassword);
-    // "show password" may put another field in its place: the one with the text sent at that click, or that and more
-    if (!fields.length && sent) fields = all.filter((i) => i.type === 'text' && !isName(i) && !isCode(i) && i.value.startsWith(sent)).slice(0, 1);
+    // "show password" may put another field in its place: of the same name, or with the text sent at that click
+    if (!fields.length && sent) fields = all.filter((i) => i.type === 'text' && !isName(i) && !isCode(i)
+      && (i.value.startsWith(sent) || ((i.name || i.id) && i.name === sentFrom.name && i.id === sentFrom.id))).slice(0, 1);
     const pw = fields[0];
     const texts = (pw ? all.slice(0, all.indexOf(pw)) : all).filter((i) => ['text', 'email', 'tel', reading && 'hidden'].includes(i.type) && !fields.includes(i)
       && !(isCode(i) && (/one-time-code/i.test(i.getAttribute('autocomplete')) || !/user|mail/i.test(i.name + i.id))));
     const named = texts.find(isName);
-    // the last one before the password, but a display name or a company is not the username where a field says it is
-    const user = pw ? texts.findLast((i) => i.getAttribute('autocomplete') === 'username') || texts.findLast(isName) || texts.at(-1) : named || (loose && texts.length === 1 ? texts[0] : undefined);
+    // the last one before the password, but a display name is not the username where another field clearly is
+    const marked = (i) => i.getAttribute('autocomplete') === 'username', clear = (i) => i.type === 'email' || /mail|username|userid/i.test(i.autocomplete + i.name + i.id);
+    const user = pw ? texts.findLast(marked) || (reading && all.find((i) => marked(i) && i.value)) || texts.findLast(clear) || texts.at(-1) : named || (loose && texts.length === 1 ? texts[0] : undefined);
     return { fields, user, pw, guess: !pw && user !== named };
   };
 
@@ -50,7 +52,6 @@ if (!globalThis.bwliteFill) {
   let filling = false; // the fill focuses the fields; that must not reopen the menu under them
   globalThis.bwliteFill = (username, password, code) => {
     const { user, pw } = loginFields(true);
-    if (pw && password === null) return false; // only the username step can use this login
     let filled = false;
     const set = (el, v) => {
       filling = true;
@@ -137,7 +138,7 @@ if (!globalThis.bwliteFill) {
     if (unfinished) return send({ username: pws.length ? '' : user?.value.trim() || '', password: '', guess, unfinished });
     const unsure = pws.some(unclear);
     if (!unsure) for (const i of pws) submitted.set(i, i.value);
-    sent = pws.at(-1)?.value || '';
+    if (pws.length) [sent, sentFrom] = [pws.at(-1).value, pws.at(-1)];
     const username = user?.value.trim() || '';
     // no password yet: the username step of a two-step login, remembered for the password step
     if (pws.length || username) send({ username, password: pws.at(-1)?.value || '', guess, unsure, old: pws.length > 1 ? pws[0].value : undefined });

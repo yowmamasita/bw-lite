@@ -114,6 +114,8 @@ const PAGES = {
   '/fixed': `<form method=post action=/welcome><input id=who name=username value=bob@fixed readonly><input type=password id=old><input type=password id=pw><button id=go>Change</button></form>`,
   '/disabled': `<form method=post action=/welcome><input id=who name=username value=bob@fixed disabled><input type=password id=old><input type=password id=pw><button id=go>Change</button></form>`,
   '/hiddenname': `<form method=post action=/welcome><input name=username autocomplete=username value=bob@fixed style="display:none"><input type=password id=old><input type=password id=pw><button id=go>Change</button></form>`,
+  '/namelast': `<form method=post action=/welcome><input type=password id=old><input type=password id=pw><input name=username autocomplete=username value=bob@fixed style="display:none"><button id=go>Change</button></form>`,
+  '/company': `<form method=post action=/welcome><input id=company name=login_company><input id=user name=account><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
   '/swap': `<form method=post action=/welcome><input id=user type=email name=email><input id=pw type=password name=password><button type=button id=show onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;n.placeholder='Visible';pw.replaceWith(n)">Show</button><button id=go>Sign in</button></form>`,
   '/reset': `<form method=post action=/welcome><input type=email id=user><input type=password id=pw autocomplete=new-password><input type=password id=again><button id=go formnovalidate>Cancel</button></form>`,
   '/honeypot': `<form><input name=username id=user><input name=email style="position:absolute;left:-9999px" id=trap><input name=x tabindex=-1 id=trap2><input type=password id=pw></form>`,
@@ -527,14 +529,6 @@ test('shortcut fills the top login, but never a re-prompt one, and survives a st
   p = await shortcut('site');
   await until('the fill past the passkey', async () => (await value(p, '#pw')) === 'pw-ben');
   await p.close();
-  await s.eval(async ([k, name]) => { // but its username is of use where only that is asked for
-    const list = JSON.parse((await chrome.storage.session.get(k))[k]);
-    list.at(-1).username = name;
-    await chrome.storage.session.set({ [k]: JSON.stringify(list) });
-  }, [k, 'passkey@only']);
-  p = await shortcut('site', '/step1');
-  await until('the username', async () => (await value(p, '#user')) === 'passkey@only');
-  await p.close();
   await s.eval(async ([k, v, used]) => { await chrome.storage.session.set({ [k]: v }); await (used ? chrome.storage.local.set({ used }) : chrome.storage.local.remove('used')); }, [k, v, used]);
   await s.close();
   p = await shortcut('reprompt');
@@ -845,7 +839,17 @@ test('a sign-up form: the email is the username, not the display name', async ()
   await p.close();
 });
 
-for (const page of ['/fixed', '/disabled', '/hiddenname']) test(`a change-password form for someone else updates nobody: ${page.slice(1)}`, async () => {
+test('a company field beside the account is not the username', async () => {
+  const p = await visit(url('site', '/company'));
+  const popup = await toolbarPopup(p);
+  await button(popup, 'Fill');
+  await gone(popup);
+  assert.deepEqual([await value(p, '#company'), await value(p, '#pw')], ['', 'pw-ben']);
+  assert.notEqual(await value(p, '#user'), '');
+  await p.close();
+}, 'Chrome');
+
+for (const page of ['/fixed', '/disabled', '/hiddenname', '/namelast']) test(`a change-password form for someone else updates nobody: ${page.slice(1)}`, async () => {
   const p = await visit(url('multi', page)); // names bob@fixed; the old password is m1's
   for (const [id, v] of [['#old', 'pw-m1'], ['#pw', 'pw-new']]) { await p.click(id); await p.type(v); }
   await p.press('Escape');
@@ -856,20 +860,20 @@ for (const page of ['/fixed', '/disabled', '/hiddenname']) test(`a change-passwo
   await p.close();
 });
 
-test('a password finished in the field that Show put in its place is saved whole', async () => {
+for (const [typed, fixed] of [['half', 'half-whole'], ['wrng', 'wrong']]) test(`a password finished in the field that Show put in its place is saved whole: ${fixed}`, async () => {
   const p = await visit(url('step', '/swap'));
   await p.click('#user'); await p.type('swap@step.example');
-  await p.click('#pw'); await p.type('half');
+  await p.click('#pw'); await p.type(typed);
   await p.press('Escape');
   await p.click('#show');
-  await p.eval(() => { const i = document.getElementById('pw'); i.focus(); i.setSelectionRange(99, 99); });
-  await p.type('-whole');
+  await p.eval(() => { const i = document.getElementById('pw'); i.focus(); i.value = ''; });
+  await p.type(fixed);
   await p.click('#go');
   await waitAt(p, '/welcome');
   await bar(p);
   const w = await reviewSave(p);
   await shows(w, 'Save the login for swap@step.example?');
-  assert.equal(Object.values(await storage(w, 'session')).find((v) => v?.kind === 'add').password, 'half-whole');
+  assert.equal(Object.values(await storage(w, 'session')).find((v) => v?.kind === 'add').password, fixed);
   await button(w, 'Not now');
   await gone(w);
   await p.close();

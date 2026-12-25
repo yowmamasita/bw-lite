@@ -141,12 +141,11 @@ chrome.commands.onCommand.addListener(async (command, tab) => {
   const v = await vault();
   const items = forSite(v, tab.url).filter((i) => !i.reprompt); // re-prompt logins need the master password, in the popup
   if (!items.length) return chrome.action.openPopup().catch(() => {}); // locked or nothing saved: show why
-  for (const item of items) {
-    const open = await stillOpen(item), only = !item.password && !!item.passkeys; // a passkey alone: its username, or the next login
-    const code = item.totp ? (await bw.totp(item.totp).catch(() => null))?.code || null : null;
-    if (await fillTab(tab.id, only ? { ...item, password: null } : item, v.equiv.get(item.a), code, open)) return markUsed(item);
-    if (!only) return;
-  }
+  // One that only holds a passkey would leave the password step to another login: only when there is no other.
+  const item = items.find((i) => i.password || !i.passkeys) || items[0];
+  const open = await stillOpen(item);
+  const code = item.totp ? (await bw.totp(item.totp).catch(() => null))?.code || null : null;
+  if (await fillTab(tab.id, item, v.equiv.get(item.a), code, open)) await markUsed(item);
 });
 
 // --- save offers: remembered per tab when a login is submitted, offered once the page has moved on -----------
@@ -160,7 +159,7 @@ chrome.commands.onCommand.addListener(async (command, tab) => {
 //   as the next one may be a second try or, from an account chooser, someone else's; unless that one only goes on from it.
 // - Old and new password together: only logins with that old password, and that username if there is one, can be updated.
 // - A password saved already is not offered. With no username beside it that means saved for any login of the site.
-// - Digits after a password that has others are taken for a one-time code.
+// - Digits are taken for a one-time code once any password was sent, or where the saved one is no PIN.
 // One at a time and before the navigation they cause: each one builds on what the last left behind.
 let submitting = Promise.resolve();
 const digits = (s) => /^\d+$/.test(s);
@@ -174,19 +173,19 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
   const { [key]: old } = await session.get(key);
   const prev = old && now - old.at <= 60e3 && old.origin === origin ? old : null;
   // Unclear whose or what this password is: offer nothing rather than the wrong thing.
-  const pin = prev?.offer ? digits(prev.offer.password) : prev?.pin; // was the password before all digits?
-  const unclear = async () => { await dropOffers(tabId); await session.set({ [key]: { at: now, username: '', url, origin, unsure: true, pin } }); };
+  const sent = !!(prev?.offer || prev?.sent); // a password, a moment ago
+  const unclear = async () => { await dropOffers(tabId); await session.set({ [key]: { at: now, username: '', url, origin, unsure: true, sent } }); };
   const changing = current && current !== password; // and not a new password typed twice
   const more = prev?.offer && password.startsWith(prev.offer.password); // typed on after a click on "show password"
   if (unsure || (password && !username && !changing && (prev?.unsure || (prev?.offer && !more)))) return unclear();
   if (!password) {
-    if (unfinished && prev?.offer) return session.set({ [key]: { at: now, username: '', url, origin, unsure: true, pin } });
+    if (unfinished && prev?.offer) return session.set({ [key]: { at: now, username: '', url, origin, unsure: true, sent } });
     if (!username) return;
     // The code after a password, sent with the username still on the page or taken for one: the offer stands.
     if (prev?.offer && username === prev.username) return session.set({ [key]: { ...prev, at: now } });
     // Digits from a field nothing names: a code, or another account's number.
     if ((prev?.offer || prev?.unsure) && guess && /^\d{4,10}$/.test(username)) return session.set({ [key]: { ...prev, at: now, unsure: true } });
-    return session.set({ [key]: { at: now, username, url, origin } }); // username step of a two-step login
+    return session.set({ [key]: { at: now, username, url, origin, sent } }); // username step of a two-step login
   }
   const named = !!username;
   username ||= prev?.username || '';
@@ -201,14 +200,13 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
   if (known.some((i) => i.password === password) || (!username && !same.length && logins.length)) {
     // e.g. the right password after a wrong one that is still being offered
     await dropOffers(tabId);
-    return session.remove(key);
+    return session.set({ [key]: { at: now, username: '', url, origin, unsure: true, sent: true } });
   }
-  // Some sites mask a one-time code without saying what it is. Only where the password before was a PIN is this one, too.
-  const before = pin ?? (same[0] && digits(same[0].password));
-  if (/^\d{1,10}$/.test(password) && (before === undefined ? !username || prev?.unsure : !before)) return unclear();
+  // Some sites mask a one-time code without saying what it is.
+  if (/^\d{1,10}$/.test(password) && ((sent && !more) || prev?.unsure || !username || same.some((i) => !digits(i.password)))) return unclear();
   const can = same.filter((i) => i.edit !== false); // the others are read-only: shared by an organization
   if (same.length && !can.length) return unclear();
-  await dropOffers(tabId, password, can[0]?.username ?? username); // this one is newer
+  await dropOffers(tabId, { a: can[0]?.a, id: can[0]?.id, username: can[0]?.username ?? username, password }); // this one is newer
   const offer = can.length ? { kind: 'update', a: can[0].a, id: can[0].id, username: can[0].username,
     choices: can.map((i) => ({ a: i.a, id: i.id, name: i.name, username: i.username, uris: i.uris, rev: i.rev })) } : { kind: 'add', username };
   // domain: sign-in often lands on another subdomain (login.example.com -> app.example.com)
@@ -231,8 +229,7 @@ async function offerSave(tabId, tab) {
   const p = await withStateLock(async () => {
     const { [name]: pending } = await session.get(name);
     // offered once, or dropped; a password on its own after it may be a second try or, from an account chooser, someone else's
-    if (pending?.offer) await session.set({ [name]: { at: pending.at, username: '', url: pending.url, origin: pending.origin, unsure: true,
-      pin: digits(pending.offer.password) } });
+    if (pending?.offer) await session.set({ [name]: { at: pending.at, username: '', url: pending.url, origin: pending.origin, unsure: true, sent: true } });
     return pending;
   });
   if (!p?.offer) return;
@@ -246,8 +243,9 @@ async function offerSave(tabId, tab) {
   chrome.tabs.sendMessage(tabId, { bwliteBar: key }, { frameId: 0 }).catch(() => session.remove(`save:${key}`));
 }
 // Every offer of a tab, its bar and a window reviewing one; not those for this same login, if given.
-async function dropOffers(tabId, password, username) {
-  const offers = Object.entries(await session.get(null)).filter(([k, r]) => k.startsWith('save:') && r?.tabId === tabId && !(r.password === password && r.username === username)).map(([k]) => k);
+async function dropOffers(tabId, but) {
+  const same = (r) => but && ['a', 'id', 'username', 'password'].every((k) => r[k] === but[k]);
+  const offers = Object.entries(await session.get(null)).filter(([k, r]) => k.startsWith('save:') && r?.tabId === tabId && !same(r)).map(([k]) => k);
   if (!offers.length) return;
   await session.remove(offers);
   chrome.tabs.sendMessage(tabId, { bwliteBar: false }, { frameId: 0 }).catch(() => {});
