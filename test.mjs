@@ -195,6 +195,21 @@ console.log('argon2id ok');
   await assert.rejects(bw.saveCipher(s, crypto.getRandomValues(new Uint8Array(64)), null, { name: 'x', uris: [] }), /changed in another app/);
   await assert.rejects(bw.saveCipher(s, key, null, { name: 'x', uris: [] }), /Log in again/);
   assert.equal(sent, null);
+  { // V1: the key changes between the check and the save
+    const v1 = crypto.getRandomValues(new Uint8Array(64)), fetchNow = globalThis.fetch;
+    const [mine, others] = [await bw.encrypt('p', v1), await bw.encrypt('p', orgKey)];
+    for (const [after, fails] of [[mine, false], [others, true], [null, false]]) {
+      let posted = false;
+      globalThis.fetch = async (_u, o) => {
+        if (o.method === 'POST') posted = true;
+        else if (posted && !after) throw new TypeError('offline'); // the save counts all the same
+        return { ok: true, text: async () => JSON.stringify(o.method === 'POST' ? { id: 'n' } : { privateKey: posted ? after : mine }) };
+      };
+      const saving = bw.saveCipher(s, v1, null, { name: 'x', uris: [] });
+      await (fails ? assert.rejects(saving, /changed during the save/) : saving);
+    }
+    globalThis.fetch = fetchNow;
+  }
   // a new login whose answer is lost may be there already; one that was refused is not
   privateKey = null; // an account without one can save too
   const answering = globalThis.fetch;

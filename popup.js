@@ -1055,8 +1055,15 @@ function saveView() {
   const close = closeSave;
   const valid = () => sv && sv.expires === expires && Number.isFinite(expires) && expires > Date.now();
   saveTimer = setTimeout(() => sv?.expires === expires && close(), Math.max(0, expires - Date.now()));
-  const isSaved = async () => (await Promise.all(unlocked().map(latestList))).some((list, n) => list.some((i) => i.password === password
-    && (i.username || '').toLowerCase() === (username || '').toLowerCase() && bw.matches(i, `${origin}/`, equiv.get(unlocked()[n]?.id))));
+  // Asks the server first: another window's save may not have reached the lists. They are read from the session because a vault
+  // may have been unlocked after this window opened.
+  const isSaved = async (a) => {
+    const [mine] = await Promise.allSettled([a, ...unlocked().filter((x) => x !== a)].map(syncAccount));
+    if (mine.status === 'rejected') throw mine.reason;
+    const lists = await session.get(accounts.map((x) => `${x.id}:list`));
+    return accounts.some(({ id }) => JSON.parse(lists[`${id}:list`] || '[]').some((i) => i.password === password
+      && (i.username || '').toLowerCase() === (username || '').toLowerCase() && bw.matches(i, `${origin}/`, equiv.get(id))));
+  };
   const target = kind === 'add' && unlocked().length > 1 && h('select', {}, unlocked().map((a) => h('option', { value: a.id }, a.label)));
   // the logins an update can mean: the same username may be saved for several apps of one site
   const choices = (kind === 'update' && sv.choices || []).filter((c) => keys[c.a]);
@@ -1076,7 +1083,7 @@ function saveView() {
       if (item?.password === password) return close(); // saved elsewhere meanwhile
       if (item && (item.username !== choice.username || item.rev !== choice.rev)) throw new Error('This login changed meanwhile; update it by hand');
       // one at a time, so that the second of two tabs offering a login sees it saved
-      const saved = await withLock('bwlite:offer', async () => !(!item && await isSaved()) && saveItem(a, item, item ? { ...item, password }
+      const saved = await withLock('bwlite:offer', async () => !(!item && await isSaved(a)) && saveItem(a, item, item ? { ...item, password }
         : { name: new URL(origin).hostname, username, password, totp: '', notes: '', uris: [origin] }, valid));
       if (!saved) return close();
       close();

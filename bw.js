@@ -302,10 +302,19 @@ export async function saveCipher(s, userKey, item, v) {
   c.encryptedFor = JSON.parse(atob(s.tokens.access.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).sub; // user id from the JWT
   if (v2 && !c.organizationId) c.encryptedByKeyId = cose.keyId(userKey); // a server with another key by now refuses it
   if (item) c.lastKnownRevisionDate = c.revisionDate;
-  const send = () => (item ? api(s, `/ciphers/${item.id}`, 'PUT', c) : api(s, '/ciphers', 'POST', c).catch((e) => {
+  const write = () => (item ? api(s, `/ciphers/${item.id}`, 'PUT', c) : api(s, '/ciphers', 'POST', c).catch((e) => {
     if (/failed \(4\d\d\)/.test(e.message)) throw e; // refused
     throw new Error(`No proper answer from the server, the login may have been saved. Sync and look before trying again (${e.message})`); // again would make a second one
   }));
+  const send = async () => {
+    const saved = await write();
+    // V2 servers compare encryptedByKeyId. For V1 only looking again shows a key that changed between the check above and the save.
+    if (!v2 && privateKey) {
+      const now = await api(s, '/accounts/profile').then((p) => p.privateKey, () => null);
+      if (now && !await decrypt(now, userKey).catch(() => null)) throw new Error('The encryption key of this account changed during the save, so other apps cannot open this login. Keep what you entered, log in again with Add vault and save it once more');
+    }
+    return saved;
+  };
   if (sealed) {
     const { envelope, key: cek } = await cose.sealItem(toSealed(item && await openSealed(item.raw, key), v, item, now));
     if (!item) c.key = `7.${b64(await cose.wrapKey(key, userKey))}`, c.login = null;

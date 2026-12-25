@@ -759,6 +759,52 @@ test('one login offered in two tabs is saved once', async () => {
   assert.equal(made.length, 1);
 });
 
+test('an offer sees a login saved where its window could not', async () => {
+  const twins = async (name) => {
+    const tabs = [];
+    for (let n = 0; n < 2; n++) {
+      const p = await visit(url('new'));
+      await submitLogin(p, name, 'pw-two');
+      await waitAt(p, '/welcome');
+      await bar(p);
+      tabs.push(p);
+    }
+    return tabs;
+  };
+  const made = async (name) => (await Promise.all([work, ben].map(decrypted))).flat().filter((i) => i.username === name).length;
+  { // the first window saves, but cannot store the list
+    const [p, q] = await twins('unstored'), w = await reviewSave(p);
+    const x = await reviewSave(q);
+    await w.eval(() => { const set = chrome.storage.local.set; chrome.storage.local.set = (v) => (Object.keys(v).some((k) => k.includes(':c:')) && window.sent ? Promise.reject(new Error('disk full')) : set.call(chrome.storage.local, v));
+      const f = window.fetch; window.fetch = (u, o) => { if (o?.method === 'POST' && /ciphers$/.test(u)) window.sent = true; return f(u, o); }; });
+    await button(w, 'Save');
+    await shows(w, 'Saved, but this list could not be updated');
+    await button(x, 'Save');
+    await gone(x);
+    assert.equal(await made('unstored'), 1);
+    await w.close(); await p.close(); await q.close();
+  }
+  { // a vault that was locked when the window opened has it by now
+    const [p, q] = await twins('unlocked'), any = await popupTab();
+    const { accounts } = await storage(any, 'local'), id = accounts.find((a) => a.email === work.email).id, all = await storage(any, 'session');
+    const part = { [`${id}:key`]: all[`${id}:key`], [`${id}:list`]: all[`${id}:list`] };
+    await any.eval((keys) => chrome.storage.session.remove(keys), Object.keys(part));
+    const x = await reviewSave(q);
+    await any.eval((v) => chrome.storage.session.set(v), part);
+    await addCipher(work, { name: 'By another window', username: 'unlocked', password: 'pw-two', uris: [new URL(url('new')).origin] });
+    await reload(any);
+    await button(any, 'sync');
+    await until('it in the list', async () => (await cached(any)).some((i) => i.username === 'unlocked'));
+    await button(x, 'Save');
+    await gone(x);
+    assert.equal(await made('unlocked'), 1);
+    for (const u of [work, ben]) for (const i of await decrypted(u)) if (['unlocked', 'unstored'].includes(i.username)) u.ciphers.delete(i.id);
+    await button(any, 'sync');
+    await until('them gone', async () => !(await cached(any)).some((i) => ['unlocked', 'unstored'].includes(i.username)));
+    await any.close(); await p.close(); await q.close();
+  }
+});
+
 test('the same login again is not offered; a changed password is an update', async () => {
   const p = await visit(url('new'));
   await submitLogin(p, 'newbie', 'pw-new');
