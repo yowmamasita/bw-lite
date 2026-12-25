@@ -176,7 +176,9 @@ export async function decryptVault(sync, userKey, prev) {
   const out = await Promise.all(sync.ciphers.filter((c) => c.type === 1 && !c.deletedDate).map(async (c) => {
     const old = prev?.get(c.id), no = (x) => (x === false ? false : undefined); // undefined keeps the cached JSON small
     const viewPassword = no(c.viewPassword), edit = no(c.edit);
-    if (old?.rev === c.revisionDate && old.viewPassword === viewPassword && old.edit === edit) return old; // a permission change leaves revisionDate alone
+    // one of an organization that can't be opened now is left out: it could be seen, but not edited or filled
+    const open = !c.organizationId || orgKeys[c.organizationId];
+    if (open && old?.rev === c.revisionDate && old.viewPassword === viewPassword && old.edit === edit) return old; // a permission change leaves revisionDate alone
     try {
       const key = c.key ? await decrypt(c.key, orgKeys[c.organizationId] || userKey) : orgKeys[c.organizationId] || userKey;
       const l = c.login || {};

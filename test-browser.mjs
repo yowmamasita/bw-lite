@@ -94,43 +94,47 @@ async function vaultServer(q, r) {
 // --- fake sites ------------------------------------------------------------
 
 // Forms and what a login from the menu puts into them, by the rules above `refuses` in inpage.js: [name, form, steps, the
-// field to open the menu on, values]. U and P stand for the username and the password; a step is a click or [field, text].
+// field to open the menu on, values]. Ids say nothing (f1), so that the names count. U and P stand for the username and the password; a step is a click or [field, text].
 const FILL = [
-  ['login', `<input id=user name=username><input id=pw type=password name=password><button id=go>Sign in</button>`, [], '#user', { user: 'U', pw: 'P' }],
-  ['login, from the password field', `<input id=user name=username><input id=pw type=password name=password>`, [], '#pw', { user: 'U', pw: 'P' }],
-  ['remember me and a search field', `<input id=q type=search name=q><input id=user type=email name=email><input id=pw type=password name=password><input type=checkbox name=remember>`, [], '#user', { q: '', user: 'U', pw: 'P' }],
-  ['phone number', `<input id=user type=tel name=phone><input id=pw type=password name=password>`, [], '#user', { user: 'U', pw: 'P' }],
-  ['account number', `<input id=user name=kontonummer><input id=pw type=password name=password>`, [], '#user', { user: 'U', pw: 'P' }],
-  ['webauthn beside username', `<input id=user name=x1 autocomplete="username webauthn"><input id=nick name=x2><input id=pw type=password name=x3 autocomplete="current-password webauthn">`, [], '#user', { user: 'U', nick: '', pw: 'P' }],
-  ['no names at all', `<input id=user><input id=pw type=password>`, [], '#user', { user: 'U', pw: 'P' }],
-  ['company first', `<input id=company name=login_company><input id=user name=kunde><input id=pw type=password name=password>`, [], '#pw', { company: '', user: 'U', pw: 'P' }],
-  ['company last', `<input id=user name=account><input id=company name=login_company><input id=pw type=password name=password>`, [], '#pw', { user: 'U', company: '', pw: 'P' }],
-  ['email and tenant', `<input id=user type=email name=email><input id=tenant name=tenant_account><input id=pw type=password name=password>`, [], '#pw', { user: 'U', tenant: '', pw: 'P' }],
-  ['display name', `<input id=user type=email name=email><input id=nick name=display_name><input id=pw type=password name=password>`, [], '#pw', { user: 'U', nick: '', pw: 'P' }],
-  ['new-password against autofill, on the username', `<input id=user name=username autocomplete=new-password><input id=pw type=password name=password>`, [], '#pw', { user: 'U', pw: 'P' }],
-  ['new-password against autofill, on the password', `<input id=user name=username><input id=pw type=password name=password autocomplete=new-password>`, [], '#user', { user: 'U', pw: 'P' }],
-  ['a fixed username', `<input id=user name=username value=fixed readonly><input id=pw type=password name=password>`, [], '#pw', { user: 'fixed', pw: 'P' }],
+  ['login', `<input id=f1 name=username><input id=pw type=password name=password><button id=go>Sign in</button>`, [], '#f1', { f1: 'U', pw: 'P' }],
+  ['login, from the password field', `<input id=f1 name=username><input id=pw type=password name=password>`, [], '#pw', { f1: 'U', pw: 'P' }],
+  ['remember me and a search field', `<input id=q type=search name=q><input id=f1 type=email name=email><input id=pw type=password name=password><input type=checkbox name=remember>`, [], '#f1', { q: '', f1: 'U', pw: 'P' }],
+  ['phone number', `<input id=f1 type=tel name=phone><input id=pw type=password name=password>`, [], '#f1', { f1: 'U', pw: 'P' }],
+  ['account number', `<input id=f1 name=kontonummer><input id=pw type=password name=password>`, [], '#f1', { f1: 'U', pw: 'P' }],
+  ['webauthn beside username', `<input id=f1 name=x1 autocomplete="username webauthn"><input id=nick name=x2><input id=pw type=password name=x3 autocomplete="current-password webauthn">`, [], '#f1', { f1: 'U', nick: '', pw: 'P' }],
+  ['no names at all', `<input id=f1><input id=pw type=password>`, [], '#f1', { f1: 'U', pw: 'P' }],
+  ['company first', `<input id=company name=login_company><input id=f1 name=kunde><input id=pw type=password name=password>`, [], '#pw', { company: '', f1: 'U', pw: 'P' }],
+  ['company last', `<input id=f1 name=account><input id=company name=login_company><input id=pw type=password name=password>`, [], '#pw', { f1: 'U', company: '', pw: 'P' }],
+  ['company_login first', `<input id=company name=company_login><input id=f1 name=kunde><input id=pw type=password name=password>`, [], '#pw', { company: '', f1: 'U', pw: 'P' }],
+  ['email and tenant', `<input id=f1 type=email name=email><input id=tenant name=tenant_account><input id=pw type=password name=password>`, [], '#pw', { f1: 'U', tenant: '', pw: 'P' }],
+  ['display name', `<input id=f1 type=email name=email><input id=nick name=display_name><input id=pw type=password name=password>`, [], '#pw', { f1: 'U', nick: '', pw: 'P' }],
+  ['new-password against autofill, on the username', `<input id=f1 name=username autocomplete=new-password><input id=pw type=password name=password>`, [], '#pw', { f1: 'U', pw: 'P' }],
+  ['new-password against autofill, on the password', `<input id=f1 name=username><input id=pw type=password name=password autocomplete=new-password>`, [], '#f1', { f1: 'U', pw: 'P' }],
+  ['a fixed username', `<input id=f1 name=username value=fixed readonly><input id=pw type=password name=password>`, [], '#pw', { f1: 'fixed', pw: 'P' }],
   // steps
-  ['username step', `<input id=user type=email name=email>`, [], '#user', { user: 'U' }],
+  ['username step', `<input id=f1 type=email name=email>`, [], '#f1', { f1: 'U' }],
   ['password step', `<input id=pw type=password name=password>`, [], '#pw', { pw: 'P' }],
   ['the password field became the email field', `<div id=box><input id=f type=password placeholder=Password><button type=button id=go onclick="box.innerHTML='<input id=f autocomplete=email placeholder=Email>'">Back</button></div>`, ['#f', '#go'], '#f', { f: 'U' }],
   ['the password field became the username field', `<div id=box><input id=f name=credential type=password><button type=button id=go onclick="box.innerHTML='<input id=f name=credential autocomplete=username value=me>'">Back</button></div>`, ['#f', '#go'], '#f', { f: 'U' }],
   // show password
-  ['shown', `<input id=user name=username><input id=pw type=password name=password><button type=button id=go onclick="pw.type='text'">Show</button>`, [['#pw', 'x'], '#go'], '#pw', { user: 'U', pw: 'P' }],
-  ['shown in another field', `<input id=user name=username><input id=pw type=password name=password><button type=button id=go onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;pw.replaceWith(n)">Show</button>`, [['#pw', 'x'], '#go'], '#user', { user: '', pw: 'x' }],
+  ['shown', `<input id=f1 name=username><input id=pw type=password name=password><button type=button id=go onclick="pw.type='text'">Show</button>`, [['#pw', 'x'], '#go'], '#pw', { f1: 'U', pw: 'P' }],
+  ['shown in another field', `<input id=f1 name=username><input id=pw type=password name=password><button type=button id=go onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;pw.replaceWith(n)">Show</button>`, [['#pw', 'x'], '#go'], '#f1', { f1: '', pw: 'x' }],
   ['old one shown, same name', `<input id=old type=password name=current><button type=button id=go onclick="const n=old.cloneNode();n.type='text';n.value=old.value;old.replaceWith(n)">Show</button><input id=pw type=password name=password>`, [['#old', 'x'], '#go'], '#pw', { old: 'x', pw: '' }],
   ['old one shown, another id', `<input id=old type=password name=currentPassword><button type=button id=go onclick="const n=old.cloneNode();n.type='text';n.id='seen';old.replaceWith(n)">Show</button><input id=pw type=password name=newPassword autocomplete=new-password>`, ['#go'], '#pw', { seen: '', pw: '' }],
   ['old one shown, marked', `<input id=old type=password autocomplete=current-password><button type=button id=go onclick="const n=document.createElement('input');n.id='seen';n.autocomplete='current-password';old.replaceWith(n)">Show</button><input id=pw type=password autocomplete=new-password>`, ['#go'], '#pw', { seen: '', pw: '' }],
+  ['the shown field asks for a recovery code now', `<input id=f1 name=username><input id=f name=credential type=password><button type=button id=go onclick="f.value='';f.type='text'">Next</button>`, [['#f1', 'me'], ['#f', 'x'], '#go'], '#f', { f1: 'me', f: '' }],
   // new passwords
+  ['registration, not marked', `<input id=f1 type=email name=email><input id=pw type=password name=password><input id=again type=password name=password_confirm>`, [], '#f1', { f1: '', pw: '', again: '' }],
   ['change', `<input id=old type=password name=old><input id=pw type=password name=new autocomplete=new-password><input id=again type=password name=again autocomplete=new-password>`, [], '#old', { old: 'P', pw: '', again: '' }],
-  ['registration', `<input id=user type=email name=email><input id=pw type=password name=password autocomplete=new-password><input id=again type=password name=confirm>`, [], '#user', { user: '', pw: '', again: '' }],
+  ['registration', `<input id=f1 type=email name=email><input id=pw type=password name=password autocomplete=new-password><input id=again type=password name=confirm>`, [], '#f1', { f1: '', pw: '', again: '' }],
   ['reset', `<input id=pw type=password name=new_password autocomplete=new-password>`, [], '#pw', { pw: '' }],
   // codes
   ['one-time-code', `<input id=pw type=password autocomplete=one-time-code>`, [], '#pw', { pw: '' }],
+  ['a code from an email', `<input id=f1 name=email_otp>`, [], '#f1', { f1: '' }],
   ['verification code', `<input id=pw type=password name=verificationCode>`, [], '#pw', { pw: '' }],
   ['six digits', `<input id=pw type=password name=code inputmode=numeric maxlength=6><input type=checkbox name=remember>`, [], '#pw', { pw: '' }],
-  ['six digits after the username', `<input id=user name=username><input id=pw type=password name=pin inputmode=numeric maxlength=6>`, [], '#user', { user: '', pw: '' }],
-  ['six digits, for a PIN', `<input id=user name=username><input id=pw type=password name=pin inputmode=numeric maxlength=6>`, [], '#user', { user: 'U', pw: 'P' }, '2468'],
+  ['six digits after the username', `<input id=f1 name=username><input id=pw type=password name=pin inputmode=numeric maxlength=6>`, [], '#f1', { f1: '', pw: '' }],
+  ['six digits, for a PIN', `<input id=f1 name=username><input id=pw type=password name=pin inputmode=numeric maxlength=6>`, [], '#f1', { f1: 'U', pw: 'P' }, '2468'],
   ['access code, for a PIN', `<input id=pw type=password name=access_code autocomplete=current-password inputmode=numeric maxlength=8>`, [], '#pw', { pw: 'P' }, '2468'],
 ];
 
@@ -148,7 +152,7 @@ const PAGES = {
   '/masked': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.value='';pw.autocomplete='one-time-code';this.id='verify'">Next</button>`,
   '/maskedname': `<input id=user name=username><input id=pw type=password name=secret><button id=go onclick="pw.value='';pw.name='userOtp';this.id='verify'">Next</button>`,
   '/label': `<input id=user name=username><input id=pw type=password name=secret><button id=go onclick="pw.value='';pw.type='text';this.id='verify'">Next</button>`,
-  '/shownretry': `<input id=user name=username><input id=pw type=password name=secret><button id=show onclick="pw.type='text'">Show</button><button id=go onclick="window.n?history.pushState(0,'','/home'):(window.n=1);pw.value=''">Sign in</button>`,
+  '/shownretry': `<input id=user name=username><input id=pw type=password name=password><button id=show onclick="pw.type='text'">Show</button><button id=go onclick="window.n?history.pushState(0,'','/home'):(window.n=1);pw.value=''">Sign in</button>`,
   '/otpstep': `<form method=post action=/step2><input id=user name=code autocomplete=one-time-code><button id=go>Verify</button></form>`,
   '/mfapw': `<input id=user name=username><input id=pw type=password name='mfa[password]'><button id=go onclick="history.pushState(0,'','/home')">Sign in</button>`,
   '/retry': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="history.pushState(0,'','/failed');user.value=pw.value=''">Sign in</button>`,
@@ -169,6 +173,8 @@ const PAGES = {
   '/newpw': `<form method=post action=/welcome><input id=pw type=password autocomplete=new-password><input id=again type=password autocomplete=new-password><button id=go>Save</button></form>`,
   '/chosenshow': `<form method=post action=/welcome><input name=username value=m1 readonly><input id=pw type=password name=password><button type=button id=show onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;pw.replaceWith(n)">Show</button><button id=go>Sign in</button></form>`,
   '/showold': `<form method=post action=/welcome><input id=user name=username><input id=old type=password name=current><button type=button id=show onclick="const n=old.cloneNode();n.type='text';n.value=old.value;old.replaceWith(n)">Show</button><input id=pw type=password name=password><button id=go>Change</button></form>`,
+  '/newsletter': `<form><input id=news type=email name=newsletter></form><div><input id=phone type=tel name=phone><input id=pw type=password name=password><button id=go onclick="history.pushState(0,'','/home')">Sign in</button></div>`,
+  '/step2id': `<form method=post action=/welcome><input type=hidden name=user value=48291><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
   '/hiddenplain': `<form method=post action=/welcome><input type=hidden name=username value=bob@fixed><input type=password id=old><input type=password id=pw><button id=go>Change</button></form>`,
   '/signupcode': `<form method=post action=/welcome><input id=mail type=email name=email><input id=code name=email_otp><input id=pw type=password name=password><button id=go>Sign up</button></form>`,
   '/autosubmit': `<form method=post action=/welcome><input name=username value=m1 readonly><input id=pw type=password name=password oninput="this.form.requestSubmit()"></form>`,
@@ -1222,6 +1228,49 @@ for (const page of ['/swap', '/swap2', '/swap3']) test(`a password corrected in 
   await p.close();
 });
 
+test('a recovery code typed into the password field that was shown and emptied is not saved', async () => {
+  const s = await popupTab(), p = await visit(url('step', '/label'));
+  await submitLogin(p, 'rec-user', 'pw-real');
+  await p.click('#pw'); await p.type('ABCD-EFGH');
+  await p.press('Escape');
+  await p.click('#verify');
+  await sleep(200);
+  assert.ok(!JSON.stringify(await storage(s, 'session')).includes('ABCD-EFGH'));
+  await p.close(); await s.close();
+});
+
+test('a login outside a form beside a newsletter form', async () => {
+  const p = await visit(url('step', '/newsletter'));
+  await p.click('#news'); await p.type('news@step.example');
+  await p.click('#phone'); await p.type('4930123');
+  await p.click('#pw'); await p.type('pw-phone');
+  await p.press('Escape');
+  await p.click('#go');
+  await bar(p);
+  const w = await reviewSave(p);
+  await shows(w, 'Save the login for 4930123?');
+  await button(w, 'Not now');
+  await gone(w);
+  await p.close();
+});
+
+test('an account number hidden on the password step is not the username', async () => {
+  const p = await visit(url('step', '/step1'));
+  await p.click('#user'); await p.type('hid@step.example');
+  await p.click('#go');
+  await waitAt(p, '/step2');
+  await p.eval(() => { location.href = '/step2id'; });
+  await waitAt(p, '/step2id');
+  await submitLogin(p, null, 'pw-hid');
+  await waitAt(p, '/welcome');
+  await bar(p);
+  const w = await reviewSave(p);
+  await shows(w, 'Save the login for hid@step.example?');
+  await button(w, 'Not now');
+  await gone(w);
+  await p.close();
+});
+
 test('a recovery code typed into the reused password field is not saved', async () => {
   const s = await popupTab(), p = await visit(url('step', '/recovery'));
   await submitLogin(p, 'rec-user', 'pw-real');
@@ -2049,6 +2098,15 @@ test('organization logins and equivalent domains; an organization that cannot be
   await button(p, 'Save');
   await until('the save under the organization key', async () => { const c = [...ben.ciphers.values()].find((x) => x.organizationId === 'org-good'); return new TextDecoder().decode(await bw.decrypt(c.login.password, orgKey)) === 'pw-shared-2'; });
   await p.close();
+  const q = await popupTab(), good = ben.orgs[0].key;
+  ben.orgs[0].key = '4.AAAA'; // it can't be opened any more: a login that could no longer be edited is not shown
+  await sync(q);
+  await search(q, 'org.example');
+  await shows(q, 'No logins matching');
+  ben.orgs[0].key = good;
+  await sync(q);
+  await shows(q, '1 login matching');
+  await q.close();
   const o = await visit(url('other'));
   await menuOf(o, '#user');
   await o.close();

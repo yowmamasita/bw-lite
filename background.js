@@ -143,7 +143,7 @@ chrome.commands.onCommand.addListener(async (command, tab) => {
   if (!items.length) return chrome.action.openPopup().catch(() => {}); // locked or nothing saved: show why
   const [item] = items;
   // it only holds a passkey: the next login may be someone else's, so ask in the popup
-  if (!item.password && item.passkeys) return chrome.action.openPopup().catch(() => {});
+  if (!item.password && item.passkeys && items.length > 1) return chrome.action.openPopup().catch(() => {});
   const open = await stillOpen(item);
   const code = item.totp ? (await bw.totp(item.totp).catch(() => null))?.code || null : null;
   if (await fillTab(tab.id, item, v.equiv.get(item.a), code, open)) await markUsed(item);

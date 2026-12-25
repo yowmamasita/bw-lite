@@ -18,7 +18,7 @@ if (!globalThis.bwliteFill) {
   // ponytail: fields inside shadow DOM aren't seen.
   // Password fields, so one switched to text by a "show password" button still counts. A page may also reuse the element
   // for something else (the code of the next step), which changes more than its type.
-  const passwords = new WeakMap(), submitted = new WeakMap(); // the latter: field -> password sent
+  const passwords = new WeakMap();
   const kind = (i) => i.getAttribute('autocomplete') || ''; // Firefox's property hides values it does not know
   const identity = (i) => [i.name, i.id, kind(i), i.inputMode, i.maxLength, i.placeholder].join('\n');
   // Some sites mask a one-time code like a password.
@@ -33,9 +33,12 @@ if (!globalThis.bwliteFill) {
   const certain = (i) => i.type === 'password' || (i.type === 'text' && passwords.get(i) === identity(i)); // the others only may be one
   const isPassword = (i) => !isCode(i) && (certain(i) || (i.type === 'text' && (/current-password/i.test(kind(i)) // not new-password: sites put that on any field to keep the browser from filling it
     || (names(i).some((n) => secrets.has(n)) && !/user|mail/i.test(kind(i))))));
-  // Other digits in an unmasked field that already sent a password: a second PIN or the next step's code, nobody can tell.
-  // (Longer ones are the same PIN, sent early by the click on "show password".)
-  const unclear = (i) => i.type === 'text' && submitted.has(i) && !i.value.startsWith(submitted.get(i)) && /^\d{4,10}$/.test(i.value);
+  // An unmasked field that sent a password and whose text the page changed since: a second try or the next step's code,
+  // nobody can tell, unless it is still called a password.
+  const left = new WeakMap(), changed = new WeakSet(); // field that sent a password -> its text as the user left it
+  const unclear = (i) => i.type === 'text' && !/passw|pwd/i.test(`${i.name} ${i.id}`) && (changed.has(i) || (left.has(i) && left.get(i) !== i.value));
+  addEventListener('beforeinput', (e) => { const i = e.composedPath()[0]; if (e.isTrusted && i.type === 'text' && left.has(i) && left.get(i) !== i.value) changed.add(i); }, true);
+  addEventListener('input', (e) => { const i = e.composedPath()[0]; if (e.isTrusted && left.has(i)) (left.set(i, i.value), i.type === 'password' && changed.delete(i)); }, true);
   let sent = ''; // the last password sent from this page
   const fromVault = new Set(), typed = new Set(); // passwords filled in here; those in a password field at a click or submit
   const loginFields = (loose, reading) => {
@@ -47,16 +50,16 @@ if (!globalThis.bwliteFill) {
     let fields = all.filter((i) => isPassword(i) || (shown(i) && typed.has(i.value)));
     // one put in its place that says nothing: it has the text sent at that click, or more
     if (!fields.length && sent) fields = all.filter((i) => shown(i) && i.value.startsWith(sent)).slice(0, 1);
-    const pw = fields[0];
-    const texts = (pw ? all.slice(0, all.indexOf(pw)) : all).filter((i) => ['text', 'email', 'tel', reading && 'hidden'].includes(i.type) && !fields.includes(i)
-      && !(isCode(i) && (/one-time-code/i.test(kind(i)) || !/user|mail/i.test(i.name + i.id))));
+    const pw = fields[0], beside = (i) => !pw || i.form === pw.form; // not from another form on the page
+    fields = fields.filter(beside);
+    const texts = (pw ? all.slice(0, all.indexOf(pw)) : all).filter((i) => beside(i) && ['text', 'email', 'tel', reading && 'hidden'].includes(i.type) && !fields.includes(i)
+      && !(isCode(i) && (/one-time-code/i.test(kind(i)) || !/user/i.test(i.name + i.id))));
     const named = texts.find(isName);
     // the last one before the password, but a display name is not the username where another field clearly is
-    const marked = (i) => /\busername\b/i.test(kind(i)), clear = (i) => i.type === 'email' || /mail|username|userid/i.test(kind(i) + i.name + i.id) || /user[-_](name|id)$|(^|[^a-z])(user|login)\]?$/i.test(i.name || i.id);
-    const likely = (i) => [i.name, i.id].some((n) => /(^|[^a-z])(user|login|account)\]?$/i.test(n));
+    const marked = (i) => /\busername\b/i.test(kind(i)), clear = (i) => i.type === 'email' || /mail|username|userid/i.test(kind(i) + i.name + i.id) || /user[-_](name|id)$|^(user|login|account)$|\[(user|login|account)\]$/i.test(i.name || i.id);
     const last = (test) => texts.findLast((i) => test(i) && !isCode(i)); // a code only where there is nothing else
-    const user = pw ? last(marked) || (reading && all.find((i) => marked(i) && i.value)) || last(clear) || last(likely) || last(() => true) || texts.at(-1)
-      || (reading && [...root.querySelectorAll('input[type=hidden]')].find((i) => i.value && /^(user(name)?|login|e?mail)$/i.test(i.name))) || undefined : named || (loose && texts.length === 1 ? texts[0] : undefined);
+    const user = pw ? last(marked) || (reading && all.find((i) => beside(i) && marked(i) && i.value)) || last(clear) || last(() => true) || texts.at(-1)
+      || (reading && fields.length > 1 && [...root.querySelectorAll('input[type=hidden]')].find((i) => beside(i) && i.value && /^(user(name)?|login|e?mail)$/i.test(i.name))) || undefined : named || (loose && texts.length === 1 ? texts[0] : undefined);
     return { fields, user, pw, guess: !pw && user !== named };
   };
 
@@ -67,7 +70,8 @@ if (!globalThis.bwliteFill) {
   // - Nothing into a form for a new password. Some login forms are marked as one, too, to keep the browser from filling them.
   // - Nothing where the password can't fit: too long, or letters where only digits go. That is a field for a code.
   // - The username never beside a password that isn't its own.
-  const refuses = (user, pw, fields) => fields.some((i) => !certain(i)) || (/new-password/i.test(pw && kind(pw))
+  const refuses = (user, pw, fields) => fields.some((i) => !certain(i) || unclear(i))
+    || (fields.length === 2 && /confirm|repeat|again|retype|verify/i.test(`${fields[1].name} ${fields[1].id}`)) || (/new-password/i.test(pw && kind(pw))
     && (fields.length > 1 || (user && nameless(user)) || /new[-_]?pass/i.test(`${pw.name} ${pw.id}`)));
   const fits = (i, v) => (i.maxLength < 0 || v.length <= i.maxLength) && !(i.inputMode === 'numeric' && /\D/.test(v));
   const ours = new WeakMap(); // field -> what was filled there
@@ -81,6 +85,7 @@ if (!globalThis.bwliteFill) {
       filling = true;
       el.focus();
       filling = false;
+      if (left.has(el)) left.set(el, v);
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v);
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
@@ -166,7 +171,7 @@ if (!globalThis.bwliteFill) {
     // a password filled from the vault is saved already, whoever's it is
     // (and a nameless field before a new one may be the old one, shown)
     const unsure = pws.some(unclear) || (!!user && nameless(user) && (pws.length > 1 || /new-password/i.test(pws[0] && kind(pws[0])))) || fromVault.has(pws.at(-1)?.value);
-    if (!unsure) for (const i of pws) submitted.set(i, i.value);
+    if (!unsure) for (const i of pws) left.set(i, i.value);
     if (pws.length) sent = pws.at(-1).value;
     const username = user && !(isCode(user) && (pws.length ? /^\d+$/.test(user.value) : !user.value.includes('@'))) ? user.value.trim() : '';
     // no password yet: the username step of a two-step login, remembered for the password step
