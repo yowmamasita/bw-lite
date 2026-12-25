@@ -127,7 +127,7 @@ const siteHttp = http.createServer(site), siteHttps = https.createServer(tls, si
 const VAULT = `http://vault.example:${await listen(vaultHttp)}`, insecure = await listen(siteHttp), secure = await listen(siteHttps);
 const url = (host, path = '/login') => `https://${host}.example:${secure}${path}`;
 const plainUrl = (host, path = '/login') => `http://${host}.example:${insecure}${path}`;
-const HOSTS = ['vault', 'site', 'login.site', 'app.site', 'other', 'plain', 'new', 'step', 'show', 'spa', 'never', 'pk', 'frames', 'multi', 'hidden', 'steam', 'locked', 'reprompt', 'once', 'twin', 'many', 'edit'].map((h) => `${h}.example`);
+const HOSTS = ['vault', 'site', 'login.site', 'app.site', 'other', 'plain', 'new', 'step', 'show', 'spa', 'never', 'pk', 'frames', 'multi', 'hidden', 'steam', 'locked', 'reprompt', 'once', 'twin', 'mixed', 'many', 'edit'].map((h) => `${h}.example`);
 
 // --- browsers: open(url), pages(), and per page eval(fn, ...args), click(selector), type(text), press(key), close() -----------------
 
@@ -578,10 +578,10 @@ test('an update never lands on a login that became another one', async () => {
 
 test('an update names its login, asks when there are several, and never replaces a newer password', async () => {
   const ids = [];
-  for (const name of ['Wiki', 'Tracker']) ids.push(await addCipher(ben, { name, username: 'same@site', password: `pw-${name}`, uris: ['https://twin.example'] }));
+  for (const name of ['Wiki', 'Tracker']) ids.push(await addCipher(ben, { name: 'Company', username: 'same@site', password: `pw-${name}`, uris: [`https://${name.toLowerCase()}.twin.example`] }));
   const s = await popupTab();
   await button(s, 'sync');
-  await until('the sync', async () => Object.values(await storage(s, 'session')).some((v) => typeof v === 'string' && v.includes('Tracker')));
+  await until('the sync', async () => Object.values(await storage(s, 'session')).some((v) => typeof v === 'string' && v.includes('tracker.twin')));
   const passwords = async () => { const all = await decrypted(ben); return ids.map((id) => all.find((i) => i.id === id).password); };
   const change = async (pw, n) => {
     const p = await visit(url('twin'));
@@ -590,7 +590,7 @@ test('an update names its login, asks when there are several, and never replaces
     await bar(p);
     const w = await reviewSave(p);
     await shows(w, 'Update the password for same@site?');
-    await w.eval((i) => { const x = document.querySelector('select'); x.value = [...x.options].find((o) => o.textContent.startsWith(i)).value; }, n);
+    await w.eval((i) => { const x = document.querySelector('select'); x.value = [...x.options].find((o) => o.textContent.startsWith(`Company · ${i.toLowerCase()}.`)).value; }, n);
     return [p, w];
   };
   let [p, w] = await change('pw-changed', 'Tracker');
@@ -704,7 +704,7 @@ test('a password field reused for a code is not a password', async () => {
   await p.close();
 });
 
-for (const [what, path] of [['turned into a number field', '/number'], ['that asks for a one-time code', '/masked'], ['named like a code', '/maskedname'], ['only unmasked and emptied', '/label']]) test(`a password field ${what} is not a password`, async () => {
+for (const [what, path] of [['turned into a number field', '/number'], ['that asks for a one-time code', '/masked'], ['named like a code', '/maskedname']]) test(`a password field ${what} is not a password`, async () => {
   const p = await visit(url('step', path));
   await submitLogin(p, 'num-user', 'pw-num');
   await p.click('#pw'); await p.type('456456');
@@ -715,6 +715,38 @@ for (const [what, path] of [['turned into a number field', '/number'], ['that as
   assert.equal(Object.values(await storage(w, 'session')).find((v) => v?.kind === 'add').password, 'pw-num');
   await button(w, 'Not now');
   await gone(w);
+  await p.close();
+});
+
+for (const [what, how] of [['typed', (p) => p.type('123456')], ['pasted', (p) => p.eval(() => { document.getElementById('pw').value = '123456'; })]]) {
+  test(`digits ${what} into an emptied, unmasked password field: a PIN or a code, so nothing is offered`, async () => {
+    const p = await visit(url('step', '/label'));
+    await submitLogin(p, 'unclear', 'pw-first');
+    await p.click('#pw');
+    await how(p);
+    await p.click('#verify');
+    await p.eval(() => { history.pushState(0, '', '/home'); });
+    await sleep(300);
+    assert.equal(await has(p, 'bwlite-save'), false);
+    await p.close();
+  });
+}
+
+test('filling a login without a password does not keep the password of the one before', async () => {
+  await addCipher(ben, { name: 'Full', username: 'alice', password: 'pw-alice', uris: ['https://mixed.example'] });
+  await addCipher(ben, { name: 'Half', username: 'zoe', uris: ['https://mixed.example'] });
+  const s = await popupTab();
+  await button(s, 'sync');
+  await until('the sync', async () => Object.values(await storage(s, 'session')).some((v) => typeof v === 'string' && v.includes('"zoe"')));
+  await s.close();
+  const p = await visit(url('mixed'));
+  await menuOf(p, '#user');
+  await clickInMenu(p, 0);
+  await until('the first', async () => (await value(p, '#pw')) === 'pw-alice');
+  await p.eval(() => document.activeElement.blur());
+  await menuOf(p, '#user');
+  await until('the other', async () => { await clickInMenu(p, (await value(p, '#user')) === 'alice' ? 1 : 0); await sleep(100); return (await value(p, '#user')) === 'zoe'; });
+  assert.equal(await value(p, '#pw'), '');
   await p.close();
 });
 

@@ -996,7 +996,8 @@ function saveView() {
   const target = kind === 'add' && unlocked().length > 1 && h('select', {}, unlocked().map((a) => h('option', { value: a.id }, a.label)));
   // the logins an update can mean: the same username may be saved for several apps of one site
   const choices = (kind === 'update' && sv.choices || []).filter((c) => keys[c.a]);
-  const label = (c) => `${c.name || '(no name)'}${accounts.length > 1 ? ` · ${acct(c.a)?.label}` : ''}`;
+  const site = (uri) => { try { return new URL(uri).host; } catch { return uri; } };
+  const label = (c) => [c.name || '(no name)', site(c.uri), accounts.length > 1 && acct(c.a)?.label].filter(Boolean).join(' · ');
   const which = choices.length > 1 && h('select', {}, choices.map((c, n) => h('option', { value: n }, label(c))));
   const save = h('button', {
     className: 'primary',
@@ -1009,7 +1010,7 @@ function saveView() {
       const item = choice ? await loadItem(choice) : null;
       if (!valid()) return close();
       if (item?.password === password) return close(); // saved elsewhere meanwhile
-      if (item && (item.username !== choice.username || item.password !== choice.was)) throw new Error('This login changed meanwhile; update it by hand');
+      if (item && (item.username !== choice.username || item.rev !== choice.rev)) throw new Error('This login changed meanwhile; update it by hand');
       const saved = await saveItem(a, item, item ? { ...item, password }
         : { name: new URL(origin).hostname, username, password, totp: '', notes: '', uris: [origin] }, valid);
       if (!saved) return close();

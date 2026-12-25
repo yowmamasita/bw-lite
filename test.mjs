@@ -441,8 +441,11 @@ assert.ok(sentTabs.length > before, 'the current-origin login can create a save 
   await sendRuntime({ bwliteSubmit: { username: '12345678', password: '', guess: true } }, page);
   assert.equal(pending().offer.username, 'frank', 'a code after the password keeps the offer');
   await sendRuntime({ bwliteSubmit: { username: '', password: 'theirs' } }, page);
-  assert.deepEqual([pending().offer.kind, pending().offer.username], ['update', 'bob'],
-    'a password after a code or a number is given to neither name, only to the one login the site has');
+  assert.equal(pending(), undefined, 'a password after a code or a number is not given to anyone');
+  await sendRuntime({ bwliteSubmit: { username: 'frank', password: 'wrong' } }, page);
+  assert.ok(pending().offer);
+  await sendRuntime({ bwliteSubmit: { username: 'frank', password: '445566', unsure: true } }, page);
+  assert.equal(pending(), undefined, 'an unclear password drops the offer');
   await sendRuntime({ bwliteSubmit: { username: 'frank', password: 'wrong' } }, page);
   await sendRuntime({ bwliteSubmit: { username: '12345678', password: '', guess: false } }, page);
   await sendRuntime({ bwliteSubmit: { username: '', password: 'theirs' } }, page);

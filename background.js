@@ -152,18 +152,20 @@ chrome.commands.onCommand.addListener(async (command, tab) => {
 // often between the two steps of a two-step login
 async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, credentials) {
   if (!credentials || typeof credentials !== 'object') return;
-  let { username, password, href, guess } = credentials;
+  let { username, password, href, guess, unsure } = credentials;
   if (!Number.isInteger(tabId) || !http(url) || typeof username !== 'string' || typeof password !== 'string') return;
   let page;
   try { page = new URL(url); } catch { return; }
   const now = Date.now(), origin = page.origin, key = `pending:${tabId}`;
   const { [key]: old } = await session.get(key);
   const prev = old && now - old.at <= 60e3 && old.origin === origin ? old : null;
+  // Unclear whose or what this password is: offer nothing rather than the wrong thing.
+  if (unsure || (password && !username && prev?.unsure)) return session.remove(key);
   if (!password) {
     // The code after a password, sent with the username still on the page or taken for one: the offer stands.
     if (prev?.offer && username === prev.username) return session.set({ [key]: { ...prev, at: now } });
-    // Digits from a field nothing names: a code, or another account's number. A password on its own after them is nobody's.
-    if (prev?.offer && guess && /^\d{4,10}$/.test(username)) return session.set({ [key]: { ...prev, at: now, username: '' } });
+    // Digits from a field nothing names: a code, or another account's number.
+    if (prev?.offer && guess && /^\d{4,10}$/.test(username)) return session.set({ [key]: { ...prev, at: now, unsure: true } });
     return session.set({ [key]: { at: now, username, url, origin } }); // username step of a two-step login
   }
   username ||= prev?.username || '';
@@ -180,7 +182,7 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
     return session.remove(key);
   }
   const offer = same.length ? { kind: 'update', a: same[0].a, id: same[0].id, username: same[0].username,
-    choices: same.map((i) => ({ a: i.a, id: i.id, name: i.name, username: i.username, was: i.password })) } : { kind: 'add', username };
+    choices: same.map((i) => ({ a: i.a, id: i.id, name: i.name, username: i.username, uri: i.uris[0], rev: i.rev })) } : { kind: 'add', username };
   // domain: sign-in often lands on another subdomain (login.example.com -> app.example.com)
   await session.set({ [key]: { at: now, username, url, origin, offer: { ...offer, password, origin, domain: bw.baseDomain(page.hostname) } } });
   // a single-page app may have moved on before this was stored; onUpdated then found nothing to offer
