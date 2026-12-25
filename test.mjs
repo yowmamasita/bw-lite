@@ -513,6 +513,36 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
   assert.equal(sessionStore.data.get('pending:12')?.offer?.username, 'after-restart');
   assert.ok(sessionStore.data.get('n:list'), 'and the vault is open');
 }
+{ // a masked code after a password, and an account chooser
+  await localStore.set({ accounts: [{ id: 'm', label: 'M' }] });
+  await sessionStore.clear();
+  await sessionStore.set({ 'm:key': testSessionKey, 'm:list': JSON.stringify([{ id: 'm1', name: 'M', username: 'alice', password: 'real-pw', uris: ['https://two.example'] }]) });
+  const send = (username, password) => sendRuntime({ bwliteSubmit: { username, password } }, { tab: { id: 13 }, frameId: 0, url: 'https://two.example/login' });
+  const pending = () => sessionStore.data.get('pending:13')?.offer;
+  const offers = () => [...sessionStore.data].filter(([k]) => k.startsWith('save:')).map(([, r]) => r.password);
+  const moved = () => tabUpdates[0](13, { status: 'complete' }, { id: 13, url: 'https://two.example/next', status: 'complete' });
+  await send('alice', 'real-pw');
+  await send('', '123456');
+  assert.equal(pending(), undefined, 'a code after the saved password is not a new password');
+  await send('alice', '123456');
+  assert.equal(pending(), undefined, 'also with the username still there');
+  await send('alice', 'changed-pw');
+  await send('', '123456');
+  assert.equal(pending().password, 'changed-pw', 'a code after a new password keeps its offer');
+  await moved();
+  assert.deepEqual(offers(), ['changed-pw']);
+  await send('', 'bobs-pw');
+  await moved();
+  assert.deepEqual(offers(), [], 'a password on its own after an offer may be anyone\'s');
+  await send('alice', 'typo');
+  await moved();
+  const [name] = [...sessionStore.data.keys()].filter((k) => k.startsWith('save:'));
+  await sessionStore.set({ [name]: { ...sessionStore.data.get(name), opened: true } });
+  await send('alice', 'right');
+  assert.deepEqual(offers(), [], 'a second try closes the window reviewing the first');
+  await moved();
+  assert.deepEqual(offers(), ['right']);
+}
 console.log('background cache, write, RP, and save-scope checks ok');
 
 // Source-loaded popup harness. It evaluates the production popup code in a

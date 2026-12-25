@@ -173,6 +173,9 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
     if ((prev?.offer || prev?.unsure) && guess && /^\d{4,10}$/.test(username)) return session.set({ [key]: { ...prev, at: now, unsure: true } });
     return session.set({ [key]: { at: now, username, url, origin } }); // username step of a two-step login
   }
+  // Some sites mask a one-time code without saying what it is. Digits after a real password are that, not a new password.
+  const code = (real) => /^\d{4,10}$/.test(password) && !/^\d+$/.test(real); // a PIN follows a PIN
+  if (prev?.offer && code(prev.offer.password) && (!username || username === prev.username)) return session.set({ [key]: { ...prev, at: now } });
   username ||= prev?.username || '';
   const v = await vault();
   if (!v.open || v.neverSave.includes(new URL(url).hostname)) return session.remove(key);
@@ -184,8 +187,10 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
     await dropOffers(tabId);
     return session.remove(key);
   }
+  if (same.length ? code(same[0].password) : !username && code('')) return; // the same, with the real password saved already
+  await dropOffers(tabId, password); // this one is newer
   const offer = same.length ? { kind: 'update', a: same[0].a, id: same[0].id, username: same[0].username,
-    choices: same.map((i) => ({ a: i.a, id: i.id, name: i.name, username: i.username, uri: i.uris[0], rev: i.rev })) } : { kind: 'add', username };
+    choices: same.map((i) => ({ a: i.a, id: i.id, name: i.name, username: i.username, uris: i.uris, rev: i.rev })) } : { kind: 'add', username };
   // domain: sign-in often lands on another subdomain (login.example.com -> app.example.com)
   await session.set({ [key]: { at: now, username, url, origin, offer: { ...offer, password, origin, domain: bw.baseDomain(page.hostname) } } });
   // a single-page app may have moved on before this was stored; onUpdated then found nothing to offer
@@ -205,10 +210,8 @@ async function offerSave(tabId, tab) {
   const name = `pending:${tabId}`;
   const p = await withStateLock(async () => {
     const { [name]: pending } = await session.get(name);
-    if (pending?.offer) { // offered once, or dropped; who it was stays, for a page that asks only for the password again
-      const { offer, ...rest } = pending;
-      await session.set({ [name]: rest });
-    }
+    // offered once, or dropped; a password on its own after it may be a second try or, from an account chooser, someone else's
+    if (pending?.offer) await session.set({ [name]: { at: pending.at, username: '', url: pending.url, origin: pending.origin, unsure: true } });
     return pending;
   });
   if (!p?.offer) return;
@@ -221,10 +224,11 @@ async function offerSave(tabId, tab) {
   await session.set({ [`save:${key}`]: { ...p.offer, tabId, expires: Date.now() + 60e3 }, [`bar:${tabId}`]: key });
   chrome.tabs.sendMessage(tabId, { bwliteBar: key }, { frameId: 0 }).catch(() => session.remove(`save:${key}`));
 }
-// Every offer of a tab, its bar and a window reviewing one.
-async function dropOffers(tabId) {
-  const offers = Object.entries(await session.get(null)).filter(([k, r]) => k.startsWith('save:') && r?.tabId === tabId).map(([k]) => k);
-  await session.remove([`bar:${tabId}`, ...offers]);
+// Every offer of a tab, its bar and a window reviewing one; not those for the password `but`.
+async function dropOffers(tabId, but) {
+  const offers = Object.entries(await session.get(null)).filter(([k, r]) => k.startsWith('save:') && r?.tabId === tabId && r.password !== but).map(([k]) => k);
+  if (!offers.length) return;
+  await session.remove(offers);
   chrome.tabs.sendMessage(tabId, { bwliteBar: false }, { frameId: 0 }).catch(() => {});
 }
 // bar:<tabId> is the offer that tab's save bar shows. Its password goes with the bar, unless its window is open.

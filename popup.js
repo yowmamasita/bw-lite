@@ -997,7 +997,7 @@ function saveView() {
   // the logins an update can mean: the same username may be saved for several apps of one site
   const choices = (kind === 'update' && sv.choices || []).filter((c) => keys[c.a]);
   const site = (uri) => { try { const u = new URL(uri); return u.host + u.pathname.replace(/\/$/, ''); } catch { return uri; } };
-  const label = (c) => [c.name || '(no name)', site(c.uri), accounts.length > 1 && acct(c.a)?.label].filter(Boolean).join(' · ');
+  const label = (c) => [c.name || '(no name)', [...new Set(c.uris.map(site))].join(', '), accounts.length > 1 && acct(c.a)?.label].filter(Boolean).join(' · ');
   const which = choices.length > 1 && h('select', {}, choices.map((c, n) => h('option', { value: n }, label(c))));
   const save = h('button', {
     className: 'primary',

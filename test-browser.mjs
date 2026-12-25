@@ -751,7 +751,7 @@ test('a second PIN with the password shown closes the first one\'s offer', async
   await p.close(); await s.close();
 });
 
-test('a retry that asks only for the password keeps its username', async () => {
+test('a retry that asks only for the password is not taken for another login', async () => {
   await addCipher(ben, { name: 'Sole', username: 'alice@sole', password: 'pw-sole', uris: ['https://sole.example'] });
   const s = await popupTab();
   await button(s, 'sync');
@@ -767,11 +767,8 @@ test('a retry that asks only for the password keeps its username', async () => {
   await waitAt(p, '/step2');
   await submitLogin(p, null, 'pw-right');
   await waitAt(p, '/welcome');
-  await bar(p);
-  const w = await reviewSave(p);
-  await shows(w, 'Save the login for bob@sole?'); // and not an update of alice, the only one saved
-  await button(w, 'Not now');
-  await gone(w);
+  await sleep(300);
+  assert.equal(await has(p, 'bwlite-save'), false); // no update of alice, the only one saved
   await p.close();
 });
 
