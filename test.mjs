@@ -208,6 +208,15 @@ console.log('argon2id ok');
       const saving = bw.saveCipher(s, v1, null, { name: 'x', uris: [] });
       await (fails ? assert.rejects(saving, /changed during the save/) : saving);
     }
+    // no answer to the second look: saved, and soon. A login of an organization isn't under this key, so there is none.
+    let looks = 0;
+    globalThis.fetch = async (_u, o) => (o.method === 'POST' || o.method === 'PUT' || !looks++ ? { ok: true, text: async () => JSON.stringify(o.method === 'GET' ? { privateKey: mine } : { id: 'n' }) } : new Promise(() => {}));
+    const began = Date.now();
+    assert.equal((await bw.saveCipher(s, v1, null, { name: 'x', uris: [] })).id, 'n');
+    assert.ok(Date.now() - began < 5000);
+    looks = 0;
+    await bw.saveCipher(s, v1, { id: 'o', key: orgKey, uris: [], raw: { id: 'o', organizationId: 'o', login: {} } }, { name: 'x', uris: [] });
+    assert.equal(looks, 1);
     globalThis.fetch = fetchNow;
   }
   // a new login whose answer is lost may be there already; one that was refused is not

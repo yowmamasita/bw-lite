@@ -309,8 +309,10 @@ export async function saveCipher(s, userKey, item, v) {
   const send = async () => {
     const saved = await write();
     // V2 servers compare encryptedByKeyId. For V1 only looking again shows a key that changed between the check above and the save.
-    if (!v2 && privateKey) {
-      const now = await api(s, '/accounts/profile').then((p) => p.privateKey, () => null);
+    if (!v2 && privateKey && !c.organizationId) {
+      let timer;
+      const now = await Promise.race([api(s, '/accounts/profile').then((p) => p.privateKey, () => null), new Promise((r) => { timer = setTimeout(r, 3000); })]); // it is saved: don't wait long
+      clearTimeout(timer);
       if (now && !await decrypt(now, userKey).catch(() => null)) throw new Error('The encryption key of this account changed during the save, so other apps cannot open this login. Keep what you entered, log in again with Add vault and save it once more');
     }
     return saved;

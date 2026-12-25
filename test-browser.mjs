@@ -795,9 +795,18 @@ test('an offer sees a login saved where its window could not', async () => {
     await reload(any);
     await button(any, 'sync');
     await until('it in the list', async () => (await cached(any)).some((i) => i.username === 'unlocked'));
+    // it says so, whatever that vault's server does, and adds it only when asked again
+    const target = await x.eval((id) => { const s = document.querySelector('select'); if (s) s.value = [...s.options].find((o) => o.value !== id).value; return s?.value; }, id);
+    let syncs = 0;
+    server.delay = (path) => path === '/api/sync' && syncs++ > 0 && new Promise(() => {}); // only the vault it goes to is asked
+    await button(x, 'Save');
+    await shows(x, 'Already saved in');
+    assert.equal(await made('unlocked'), 1);
+    assert.equal(syncs, 1, target);
+    server.delay = null;
     await button(x, 'Save');
     await gone(x);
-    assert.equal(await made('unlocked'), 1);
+    assert.equal(await made('unlocked'), 2);
     for (const u of [work, ben]) for (const i of await decrypted(u)) if (['unlocked', 'unstored'].includes(i.username)) u.ciphers.delete(i.id);
     await button(any, 'sync');
     await until('them gone', async () => !(await cached(any)).some((i) => ['unlocked', 'unstored'].includes(i.username)));

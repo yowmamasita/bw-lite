@@ -1055,14 +1055,22 @@ function saveView() {
   const close = closeSave;
   const valid = () => sv && sv.expires === expires && Number.isFinite(expires) && expires > Date.now();
   saveTimer = setTimeout(() => sv?.expires === expires && close(), Math.max(0, expires - Date.now()));
-  // Asks the server first: another window's save may not have reached the lists. They are read from the session because a vault
-  // may have been unlocked after this window opened.
+  // Asks the server first: another window's save may not have reached the list. The other vaults' lists are only as new as their
+  // last sync, so a match there asks instead of dropping the login; they are read from the session because one may have been
+  // unlocked after this window opened.
+  let anyway = false;
   const isSaved = async (a) => {
-    const [mine] = await Promise.allSettled([a, ...unlocked().filter((x) => x !== a)].map(syncAccount));
-    if (mine.status === 'rejected') throw mine.reason;
+    await syncAccount(a);
     const lists = await session.get(accounts.map((x) => `${x.id}:list`));
-    return accounts.some(({ id }) => JSON.parse(lists[`${id}:list`] || '[]').some((i) => i.password === password
-      && (i.username || '').toLowerCase() === (username || '').toLowerCase() && bw.matches(i, `${origin}/`, equiv.get(id))));
+    const has = ({ id }) => JSON.parse(lists[`${id}:list`] || '[]').some((i) => i.password === password
+      && (i.username || '').toLowerCase() === (username || '').toLowerCase() && bw.matches(i, `${origin}/`, equiv.get(id)));
+    if (has(a)) return true;
+    const other = !anyway && accounts.find(has);
+    if (other) {
+      anyway = true;
+      throw new Error(`Already saved in ${other.label}. Save again to add it to ${a.label} too`);
+    }
+    return false;
   };
   const target = kind === 'add' && unlocked().length > 1 && h('select', {}, unlocked().map((a) => h('option', { value: a.id }, a.label)));
   // the logins an update can mean: the same username may be saved for several apps of one site
