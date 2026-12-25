@@ -100,6 +100,21 @@ const rawUnknown = { id: 'raw', revisionDate: '1', type: 1, data: { opaque: 'kee
 await bw.saveCipher({ server: 'https://vault.example', tokens: { access: jwt, expires: Date.now() + 60e3 } }, k,
   { id: 'raw', raw: rawUnknown, key: k, password: 'old', uris: [] },
   { name: 'Name', username: 'u', password: 'new', totp: '', notes: '', uris: [] });
+{ // attachments go back with their keys, in the form the server takes them
+  const raw = { id: 'att', revisionDate: '1', type: 1, login: {}, attachments: [{ id: 'f1', fileName: '2.name', key: '2.key', url: 'x', size: '1' }] };
+  const kept = savedBody;
+  await bw.saveCipher({ server: 'https://vault.example', tokens: { access: jwt, expires: Date.now() + 60e3 } }, k,
+    { id: 'att', raw, key: k, uris: [] }, { name: 'Name', username: '', password: '', totp: '', notes: '', uris: [] });
+  assert.deepEqual([savedBody.attachments2, savedBody.attachments], [{ f1: { fileName: '2.name', key: '2.key' } }, undefined]);
+  savedBody = kept;
+}
+{ // logins that can't work say why
+  const answer = (status, j) => ({ ok: status === 200, status, json: async () => j, text: async () => JSON.stringify(j) });
+  globalThis.fetch = async () => answer(502, {});
+  await assert.rejects(bw.login('https://vault.example', 'a@b.c', 'pw', 'd'), /Could not reach the server/);
+  globalThis.fetch = async (u) => (String(u).includes('prelogin') ? answer(200, { kdf: 0, kdfIterations: 5000 }) : answer(400, { TwoFactorProviders2: { 7: null } }));
+  await assert.rejects(bw.login('https://vault.example', 'a@b.c', 'pw', 'd'), /Only authenticator-app 2FA/);
+}
 globalThis.fetch = oldFetch;
 assert.deepEqual(savedBody.data, { opaque: 'keep' }, 'unknown cipher fields survive an edit');
 assert.equal(savedBody.lastKnownRevisionDate, '1', 'edits keep the revision captured by the form for optimistic concurrency');
@@ -467,6 +482,27 @@ assert.equal(sessionStore.data.get(`save:${subKey}`).origin, 'https://login.two.
 assert.equal(sessionStore.data.has('pending:7'), false, 'a pending login is offered once');
 assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, frameId: 0, url: 'https://two.example/home' })).opened, true,
   'the save offer opens from another page of the same site');
+{ // offers go nowhere once they are old or the tab is on another site, and are dropped either way
+  const submit = () => sendRuntime({ bwliteSubmit: { username: 'gone', password: 'pw' } }, { tab: { id: 11 }, url: 'https://two.example/login' });
+  const loaded = (url) => tabUpdates[0](11, { status: 'complete' }, { id: 11, url, status: 'complete' });
+  const n = sentTabs.length;
+  await submit();
+  await loaded('https://elsewhere.example/');
+  await submit();
+  await sessionStore.set({ 'pending:11': { ...sessionStore.data.get('pending:11'), at: Date.now() - 61e3 } });
+  await loaded('https://two.example/home');
+  assert.equal(sentTabs.length, n);
+  assert.equal(sessionStore.data.has('pending:11'), false);
+}
+{ // "Never lock" after a browser restart: reading the vault from disk changes storage, which must not drop the offer
+  const key = new Uint8Array(64).fill(5);
+  await localStore.set({ accounts: [{ id: 'n', label: 'N', persistKey: bw.b64(key) }],
+    'n:index4': await bw.encrypt(JSON.stringify([{ id: 'n1', name: 'N', username: 'kept', password: 'p', uris: ['https://two.example'] }]), key) });
+  await sessionStore.clear();
+  await sendRuntime({ bwliteSubmit: { username: 'after-restart', password: 'pw' } }, { tab: { id: 12 }, url: 'https://two.example/login' });
+  assert.equal(sessionStore.data.get('pending:12')?.offer?.username, 'after-restart');
+  assert.ok(sessionStore.data.get('n:list'), 'and the vault is open');
+}
 console.log('background cache, write, RP, and save-scope checks ok');
 
 // Source-loaded popup harness. It evaluates the production popup code in a
@@ -778,6 +814,8 @@ console.log('popup storage, passkey, account, save-window, and move checks ok');
   assert.equal(await ctx.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(), true, 'sites see a platform authenticator');
   assert.equal(JSON.stringify(await ctx.PublicKeyCredential.getClientCapabilities()), '{"conditionalGet":true,"userVerifyingPlatformAuthenticator":true}',
     'client capabilities keep the native fields and add the platform authenticator');
+  const unreadable = { get challenge() { throw new Error('no'); } };
+  assert.equal(await ctx.navigator.credentials.get({ publicKey: unreadable }), null, 'options we cannot read are left to the browser');
   console.log('page credential checks ok');
 }
 const inpageSource = await readFile('./inpage.js', 'utf8');

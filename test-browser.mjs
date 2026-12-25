@@ -100,6 +100,7 @@ const PAGES = {
   '/masked': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.value='';pw.autocomplete='one-time-code';this.id='verify'">Next</button>`,
   '/maskedname': `<input id=user name=username><input id=pw type=password name=secret><button id=go onclick="pw.value='';pw.name='userOtp';this.id='verify'">Next</button>`,
   '/label': `<input id=user name=username><input id=pw type=password name=secret><button id=go onclick="pw.value='';pw.type='text';this.id='verify'">Next</button>`,
+  '/shownretry': `<input id=user name=username><input id=pw type=password name=secret><button id=show onclick="pw.type='text'">Show</button><button id=go onclick="window.n?history.pushState(0,'','/home'):(window.n=1);pw.value=''">Sign in</button>`,
   '/mfapw': `<input id=user name=username><input id=pw type=password name='mfa[password]'><button id=go onclick="history.pushState(0,'','/home')">Sign in</button>`,
   '/retry': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="history.pushState(0,'','/failed');user.value=pw.value=''">Sign in</button>`,
   '/child': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="parent.postMessage('in','*')">Sign in</button>`,
@@ -658,6 +659,23 @@ for (const [what, path] of [['turned into a number field', '/number'], ['that as
   await bar(p);
   const w = await reviewSave(p);
   assert.equal(Object.values(await storage(w, 'session')).find((v) => v?.kind === 'add').password, 'pw-num');
+  await button(w, 'Not now');
+  await gone(w);
+  await p.close();
+});
+
+test('a second try with the password still shown replaces the first', async () => {
+  const p = await visit(url('step', '/shownretry'));
+  await p.click('#user'); await p.type('retrier');
+  await p.click('#pw'); await p.type('pw-bad');
+  await p.click('#show');
+  await p.click('#go');
+  await p.click('#pw'); await p.type('pw-good');
+  await p.press('Escape');
+  await p.click('#go');
+  await bar(p);
+  const w = await reviewSave(p);
+  assert.equal(Object.values(await storage(w, 'session')).find((v) => v?.kind === 'add').password, 'pw-good');
   await button(w, 'Not now');
   await gone(w);
   await p.close();
@@ -1283,6 +1301,17 @@ test('sync drops what the server dropped and follows a permission change', async
   assert.ok(!Object.keys(await storage(p, 'local')).some((k) => k.includes(id)), 'nothing left on disk');
   await search(p, 'viewer');
   assert.ok(!/\bpass\b/.test(await text(p)), 'the password is hidden now');
+  await p.close();
+});
+
+test('a sync that brings nothing new leaves the lists as they were', async () => { // the fill guards compare logins
+  const p = await popupTab();
+  const lists = async () => Object.fromEntries(Object.entries(await storage(p, 'session')).filter(([k]) => k.endsWith(':list')));
+  await sync(p);
+  const before = await lists();
+  assert.equal(Object.keys(before).length, 2);
+  await sync(p);
+  assert.deepEqual(await lists(), before);
   await p.close();
 });
 
