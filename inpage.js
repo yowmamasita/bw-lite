@@ -28,18 +28,19 @@ if (!globalThis.bwliteFill) {
   // Other digits in an unmasked field that already sent a password: a second PIN or the next step's code, nobody can tell.
   // (Longer ones are the same PIN, sent early by the click on "show password".)
   const unclear = (i) => i.type === 'text' && submitted.has(i) && !i.value.startsWith(submitted.get(i)) && /^\d{4,10}$/.test(i.value);
-  let sent = '', sentFrom; // the last password sent from this page, and the name and id its field had
+  let sent = ''; // the last password sent from this page
+  const secrets = new Set(), fromVault = new Set(); // name and id of each password field seen here; passwords filled from the vault
   const field = (i) => (i.name || i.id) && `${i.name}\n${i.id}`;
   const loginFields = (loose, reading) => {
     const root = document.activeElement?.closest('form') || document;
     const all = [...root.querySelectorAll('input')].filter((i) => visible(i, reading));
-    for (const i of all) if (i.type === 'password') passwords.set(i, identity(i));
+    for (const i of all) if (i.type === 'password') (passwords.set(i, identity(i)), field(i) && secrets.add(field(i)));
     const isName = (i) => i.type === 'email' || /user|mail|login/i.test(i.autocomplete + i.name + i.id);
     let fields = all.filter(isPassword);
     // "show password" may put another field in its place: with the text sent at that click, or more
-    const revealed = fields.length || !sent ? [] : all.filter((i) => i.type === 'text' && !isCode(i));
-    fields = fields.concat(revealed.filter((i) => i.value.startsWith(sent) && (field(i) === sentFrom || !isName(i))).slice(0, 1));
-    const swapped = fields.length ? undefined : revealed.find((i) => i.value && field(i) === sentFrom); // the same field with other text: a correction or something else
+    const revealed = all.filter((i) => i.type === 'text' && !isCode(i) && !fields.includes(i)), replaced = (i) => secrets.has(field(i));
+    if (!fields.length && sent) fields = revealed.filter((i) => i.value.startsWith(sent) && (replaced(i) || !isName(i))).slice(0, 1);
+    const swapped = revealed.find((i) => i.value && !fields.includes(i) && replaced(i)); // the same field with other text: a correction or something else
     const pw = fields[0] || swapped;
     const texts = (pw ? all.slice(0, all.indexOf(pw)) : all).filter((i) => ['text', 'email', 'tel', reading && 'hidden'].includes(i.type) && !fields.includes(i) && i !== swapped
       && !(isCode(i) && (/one-time-code/i.test(i.getAttribute('autocomplete')) || !/user|mail/i.test(i.name + i.id))));
@@ -67,7 +68,7 @@ if (!globalThis.bwliteFill) {
       filled = true;
     };
     for (const [i, v] of [[user, username], [pw, password]]) {
-      if (i && v) (set(i, v), ours.set(i, v));
+      if (i && v) (set(i, v), ours.set(i, v), i === pw && fromVault.add(v));
       else if (i?.value && ours.get(i) === i.value) set(i, ''); // from another login, filled before: never mix the two
     }
     if (code) navigator.clipboard?.writeText(code).catch(() => {});
@@ -141,10 +142,10 @@ if (!globalThis.bwliteFill) {
     const unfinished = pws.length < fields.length || (pws.length > 2 && pws.at(-1).value !== pws.at(-2).value);
     if (unfinished) return send({ username: pws.length ? '' : user?.value.trim() || '', password: '', guess, unfinished });
     // a password filled from the vault is saved already, whoever's it is
-    const unsure = !!swapped || pws.some(unclear) || (pws.length > 0 && ours.get(pws.at(-1)) === pws.at(-1).value);
+    const unsure = !!swapped || pws.some(unclear) || fromVault.has(pws.at(-1)?.value);
     if (!unsure) for (const i of pws) submitted.set(i, i.value);
-    if (pws.length) [sent, sentFrom] = [pws.at(-1).value, field(pws.at(-1))];
-    const username = user && !(isCode(user) && /^\d+$/.test(user.value)) ? user.value.trim() : '';
+    if (pws.length) sent = pws.at(-1).value;
+    const username = user && !(isCode(user) && (pws.length ? /^\d+$/.test(user.value) : !user.value.includes('@'))) ? user.value.trim() : '';
     // no password yet: the username step of a two-step login, remembered for the password step
     if (pws.length || username || swapped) send({ username, password: pws.at(-1)?.value || '', guess, unsure, old: pws.length > 1 ? pws[0].value : undefined });
   }

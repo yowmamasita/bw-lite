@@ -555,6 +555,8 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
     ['typed on after a click on Show, new', [], [send('carol', ''), send('', '12'), send('', '123456')], add('carol', '123456')],
     ['words typed on after a click on Show', [A], [send('alice', ''), send('', 'long'), send('', 'longer')], update('A', 'longer')],
     ['a new password typed twice after a failed one', [A], [send('alice', 'typo'), change('', 'x', 'x')], none],
+    ['the same password on its own again', [A], [send('alice', 'x'), send('', 'x')], none],
+    ['the same PIN again', [], [send('carol', '9876'), send('carol', '9876')], add('carol', '9876')],
     // change-password forms
     ['old and new', [A, B], [change('', 'pw-a', 'x')], update('A', 'x')],
     ['new one is used elsewhere', [A, B], [change('', 'pw-a', 'pw-b')], update('A', 'pw-b')],
@@ -586,6 +588,7 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
     ['masked code after a new PIN', [], [send('carol', '9876'), next, send('carol', '654321')], none],
     ['masked code at an address the login is not for', [{ ...A, m: [3], uris: ['https://two.example/login'] }], [send('alice', 'pw-a'), next, send('alice', '123456', { on: '/verify' })], none],
     ['masked code on another address of the site', [{ ...A, m: [1] }], [send('alice', 'pw-a'), next, send('alice', '123456', { on: 'verify.' })], none],
+    ['masked code on another address, after a filled password', [{ ...A, m: [1] }], [send('alice', 'pw-a', { unsure: true }), next, send('alice', '123456', { on: 'verify.' })], none],
     ['a long recovery code', [A], [send('alice', 'pw-a'), next, send('alice', '123456789012')], none],
     ['a PIN typed on after a click on Show', [{ ...A, password: '1234' }], [send('alice', '98'), send('alice', '9876')], update('A', '9876')],
     ['a PIN for a PIN', [{ ...A, password: '1234' }], [send('alice', '9876')], update('A', '9876')],

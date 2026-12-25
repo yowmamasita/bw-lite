@@ -175,9 +175,10 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
   // Unclear whose or what this password is: offer nothing rather than the wrong thing.
   // a password was sent a moment ago, also on another address of the site
   const sent = !!(old && now - old.at <= 60e3 && (old.offer || old.sent) && bw.baseDomain(new URL(old.origin).hostname) === bw.baseDomain(page.hostname));
-  const unclear = async () => { await dropOffers(tabId); await session.set({ [key]: { at: now, username: '', url, origin, unsure: true, sent } }); };
+  const unclear = async () => { await dropOffers(tabId); await session.set({ [key]: { at: now, username: '', url, origin, unsure: true, sent: sent || !!password } }); };
   const changing = current && current !== password; // and not a new password typed twice
-  const more = prev?.offer && password.startsWith(prev.offer.password); // typed on after a click on "show password"
+  // typed on after a click on "show password", or all the same again
+  const more = prev?.offer && password.startsWith(prev.offer.password) && (password !== prev.offer.password || username === prev.username);
   if (unsure || (password && !username && !changing && (prev?.unsure || (prev?.offer && !more)))) return unclear();
   if (!password) {
     if (unfinished && prev?.offer) return session.set({ [key]: { at: now, username: '', url, origin, unsure: true, sent } });

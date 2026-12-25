@@ -122,6 +122,9 @@ const PAGES = {
   '/chosen': `<form method=post action=/welcome><input name=username value=someone@else readonly><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
   '/mailotp': `<form method=post action=/newpw><input id=user name=email_otp><button id=go>Next</button></form>`,
   '/newpw': `<form method=post action=/welcome><input id=pw type=password autocomplete=new-password><input id=again type=password autocomplete=new-password><button id=go>Save</button></form>`,
+  '/chosenshow': `<form method=post action=/welcome><input name=username value=m1 readonly><input id=pw type=password name=password><button type=button id=show onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;pw.replaceWith(n)">Show</button><button id=go>Sign in</button></form>`,
+  '/showold': `<form method=post action=/welcome><input id=user name=username><input id=old type=password name=current><button type=button id=show onclick="const n=old.cloneNode();n.type='text';n.value=old.value;old.replaceWith(n)">Show</button><input id=pw type=password name=password><button id=go>Change</button></form>`,
+  '/bare': `<div id=box><input type=password><button id=go onclick="history.pushState(0,'','/back');box.innerHTML='<input autocomplete=username>'">Next</button></div>`,
   '/company2': `<form method=post action=/welcome><input id=company name=login_company><input id=acct name=kunde><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
   '/recovery': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.type='text';pw.name='recovery_code';pw.value='';this.id='verify'">Next</button>`,
   '/swap2': `<form method=post action=/welcome><input id=user type=email name=email><input id=pw type=password name=user[password]><button type=button id=show onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;pw.replaceWith(n)">Show</button><button id=go>Sign in</button></form>`,
@@ -893,6 +896,49 @@ test('a password filled for a fixed username that is someone else is not offered
   await p.close();
 }, 'Chrome');
 
+test('a filled password stays one when Show puts another field in its place', async () => {
+  const p = await visit(url('multi', '/chosenshow'));
+  const popup = await toolbarPopup(p); // two logins here, the page names m1
+  const n = await popup.eval(() => [...document.querySelectorAll('.row')].findIndex((r) => r.textContent.includes('m2')));
+  assert.ok(n >= 0);
+  await button(popup, 'Fill', n);
+  await gone(popup);
+  await p.click('#show');
+  await p.click('#go');
+  await waitAt(p, '/welcome');
+  await sleep(300);
+  assert.equal(await has(p, 'bwlite-save'), false);
+  await p.close();
+}, 'Chrome');
+
+test('an old password that was shown in another field does not widen the update', async () => {
+  const p = await visit(url('multi', '/showold'));
+  await p.click('#user'); await p.type('m1');
+  await p.click('#old'); await p.type('not-saved');
+  await p.press('Escape');
+  await p.click('#show');
+  await p.click('#pw'); await p.type('pw-new');
+  await p.press('Escape');
+  await p.click('#go');
+  await waitAt(p, '/welcome');
+  await sleep(300);
+  assert.equal(await has(p, 'bwlite-save'), false);
+  await p.close();
+});
+
+test('a username step after a nameless password field gets the username', async () => {
+  const p = await visit(url('site', '/bare'));
+  await p.click('input'); await p.type('pw-typed');
+  await p.press('Escape');
+  await p.click('#go');
+  await p.click('input'); await p.type('b');
+  const popup = await toolbarPopup(p);
+  await button(popup, 'Fill');
+  await gone(popup);
+  assert.ok(!['', 'b', 'pw-ben'].includes(await value(p, 'input')));
+  await p.close();
+}, 'Chrome');
+
 test('a shown and corrected password field is filled as one', async () => {
   const p = await visit(url('site', '/swapstep'));
   await p.click('#pw'); await p.type('wrng');
@@ -906,9 +952,9 @@ test('a shown and corrected password field is filled as one', async () => {
   await p.close();
 }, 'Chrome');
 
-test('a code sent by email is not a username', async () => {
+for (const code of ['654321', 'AB12CD']) test(`a code sent by email is not a username: ${code}`, async () => {
   const p = await visit(url('step', '/mailotp'));
-  await p.click('#user'); await p.type('654321');
+  await p.click('#user'); await p.type(code);
   await p.click('#go');
   await waitAt(p, '/newpw');
   for (const id of ['#pw', '#again']) { await p.click(id); await p.type('pw-new'); }
@@ -917,7 +963,7 @@ test('a code sent by email is not a username', async () => {
   await waitAt(p, '/welcome');
   await bar(p);
   const w = await reviewSave(p);
-  assert.ok(!(await text(w)).includes('654321'));
+  assert.ok(!(await text(w)).includes(code));
   await button(w, 'Not now');
   await gone(w);
   await p.close();
