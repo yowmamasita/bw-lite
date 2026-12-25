@@ -34,11 +34,13 @@ if (!globalThis.bwliteFill) {
   const isPassword = (i) => !isCode(i) && (certain(i) || (i.type === 'text' && (/current-password/i.test(kind(i)) // not new-password: sites put that on any field to keep the browser from filling it
     || (names(i).some((n) => secrets.has(n)) && !/user|mail/i.test(kind(i))))));
   // An unmasked field that sent a password and whose text the page changed since: a second try or the next step's code,
-  // nobody can tell, unless it is still called a password.
-  const left = new WeakMap(), changed = new WeakSet(); // field that sent a password -> its text as the user left it
-  const unclear = (i) => i.type === 'text' && !/passw|pwd/i.test(`${i.name} ${i.id}`) && (changed.has(i) || (left.has(i) && left.get(i) !== i.value));
-  addEventListener('beforeinput', (e) => { const i = e.composedPath()[0]; if (e.isTrusted && i.type === 'text' && left.has(i) && left.get(i) !== i.value) changed.add(i); }, true);
-  addEventListener('input', (e) => { const i = e.composedPath()[0]; if (e.isTrusted && left.has(i)) (left.set(i, i.value), i.type === 'password' && changed.delete(i)); }, true);
+  // nobody can tell, unless it was unmasked already when it sent it and is called a password.
+  const left = new WeakMap(), changed = new WeakSet(); // field that sent a password -> how the user left it
+  const note = (i, v = i.value) => left.set(i, { v, retry: i.type === 'text' && /passw|pwd/i.test(`${i.name} ${i.id}`) });
+  const moved = (i) => left.has(i) && left.get(i).v !== i.value && !left.get(i).retry;
+  const unclear = (i) => i.type === 'text' && (changed.has(i) || moved(i));
+  addEventListener('beforeinput', (e) => { const i = e.composedPath()[0]; if (e.isTrusted && i.type === 'text' && moved(i)) changed.add(i); }, true);
+  addEventListener('input', (e) => { const i = e.composedPath()[0]; if (e.isTrusted && left.has(i)) (note(i), i.type === 'password' && changed.delete(i)); }, true);
   let sent = ''; // the last password sent from this page
   const fromVault = new Set(), typed = new Set(); // passwords filled in here; those in a password field at a click or submit
   const loginFields = (loose, reading) => {
@@ -53,13 +55,13 @@ if (!globalThis.bwliteFill) {
     const pw = fields[0], beside = (i) => !pw || i.form === pw.form; // not from another form on the page
     fields = fields.filter(beside);
     const texts = (pw ? all.slice(0, all.indexOf(pw)) : all).filter((i) => beside(i) && ['text', 'email', 'tel', reading && 'hidden'].includes(i.type) && !fields.includes(i)
-      && !(isCode(i) && (/one-time-code/i.test(kind(i)) || !/user/i.test(i.name + i.id))));
+      && !(isCode(i) && (/one-time-code/i.test(kind(i)) || ![i.name, i.id].some((n) => /user[-_]?name|user([-_]?id)?\]?$/i.test(n)))));
     const named = texts.find(isName);
     // the last one before the password, but a display name is not the username where another field clearly is
     const marked = (i) => /\busername\b/i.test(kind(i)), clear = (i) => i.type === 'email' || /mail|username|userid/i.test(kind(i) + i.name + i.id) || /user[-_](name|id)$|^(user|login)$|\[(user|login)\]$/i.test(i.name || i.id);
     const account = (i) => /^account$|\[account\]$/i.test(i.name || i.id); // or the company's, before a phone number
     const last = (test) => texts.findLast((i) => test(i) && !isCode(i)); // a code only where there is nothing else
-    const user = pw ? last(marked) || (reading && all.find((i) => beside(i) && marked(i) && i.value)) || last(clear) || last((i) => i.type === 'tel') || last(account) || last(() => true) || texts.at(-1)
+    const user = pw ? last(marked) || (reading && all.find((i) => beside(i) && marked(i) && i.value)) || last(clear) || (last(() => true)?.type !== 'tel' && last(account)) || last(() => true) || texts.at(-1)
       || (reading && fields.length > 1 && [...root.querySelectorAll('input[type=hidden]')].find((i) => beside(i) && i.value && /^(user(name)?|login|e?mail)$/i.test(i.name))) || undefined : named || (loose && texts.length === 1 ? texts[0] : undefined);
     return { fields, user, pw, guess: !pw && user !== named };
   };
@@ -72,8 +74,8 @@ if (!globalThis.bwliteFill) {
   // - Nothing where the password can't fit: too long, or letters where only digits go. That is a field for a code.
   // - The username never beside a password that isn't its own.
   const refuses = (user, pw, fields) => fields.some((i) => !certain(i) || unclear(i))
-    || (fields.length === 2 && /confirm|repeat|again|retype|verify/i.test(`${fields[1].name} ${fields[1].id}`)) || (/new-password/i.test(pw && kind(pw))
-    && (fields.length > 1 || (user && nameless(user)) || /new[-_]?pass/i.test(`${pw.name} ${pw.id}`)));
+    || (pw && /new[-_]?pass/i.test(`${pw.name} ${pw.id}`)) || (fields.length === 2 && /confirm|repeat|again|retype|verify/i.test(`${fields[1].name} ${fields[1].id}`)) || (/new-password/i.test(pw && kind(pw))
+    && (fields.length > 1 || (user && nameless(user))));
   const fits = (i, v) => (i.maxLength < 0 || v.length <= i.maxLength) && !(i.inputMode === 'numeric' && /\D/.test(v));
   const ours = new WeakMap(); // field -> what was filled there
   let filling = false; // the fill focuses the fields; that must not reopen the menu under them
@@ -87,7 +89,7 @@ if (!globalThis.bwliteFill) {
       filling = true;
       el.focus();
       filling = false;
-      if (left.has(el)) left.set(el, v);
+      if (left.has(el)) note(el, v);
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v);
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
@@ -164,7 +166,7 @@ if (!globalThis.bwliteFill) {
     [last, lastAt] = [text, Date.now()];
     if (!again) chrome.runtime.sendMessage({ bwliteSubmit: { ...m, href: location.href } }).catch(() => {});
   };
-  function capture() {
+  function capture(button) {
     const { fields, user, guess } = loginFields(true, true), pws = fields.filter((i) => i.value);
     for (const i of pws) typed.add(i.value);
     // a button on a form that isn't filled in, or whose repeated password differs (Cancel, Show): takes back what an earlier click sent
@@ -173,20 +175,25 @@ if (!globalThis.bwliteFill) {
     // a password filled from the vault is saved already, whoever's it is
     // (and a nameless field before a new one may be the old one, shown)
     const unsure = pws.some(unclear) || (!!user && nameless(user) && (pws.length > 1 || /new-password/i.test(pws[0] && kind(pws[0])))) || fromVault.has(pws.at(-1)?.value);
-    for (const i of pws) if (!unclear(i)) left.set(i, i.value); // one from the vault too: the page may reuse its field
+    for (const i of fields) if (!unclear(i)) note(i); // one from the vault too: the page may reuse its field
     if (pws.length) sent = pws.at(-1).value;
+    // Cancel or Show on a filled-in password change that has a submit button of its own
+    if (pws.length > 1 && button?.type === 'button' && [...button.form?.elements || []].some((i) => i.type === 'submit')) return;
     const username = user && !(isCode(user) && (pws.length ? /^\d+$/.test(user.value) : !user.value.includes('@'))) ? user.value.trim() : '';
     // no password yet: the username step of a two-step login, remembered for the password step
     if (pws.length || username) send({ username, password: pws.at(-1)?.value || '', guess, unsure, old: pws.length > 1 ? pws[0].value : undefined });
   }
-  document.addEventListener('submit', capture, true);
+  document.addEventListener('submit', () => capture(), true);
   document.addEventListener('keydown', (e) => e.key === 'Enter' && e.target instanceof HTMLInputElement && capture(), true);
-  document.addEventListener('click', (e) => e.isTrusted && e.target.closest?.('button, input[type=submit], [role=button]') && capture(), true);
+  document.addEventListener('click', (e) => {
+    const button = e.isTrusted && e.target.closest?.('button, input[type=submit], [role=button]');
+    if (button) capture(button);
+  }, true);
 
   // Leaving by a link ("Forgot password?") submits nothing: takes back what a click on Show sent.
   document.addEventListener('click', (e) => {
     const a = e.isTrusted && e.target.closest?.('a[href]');
-    if (!a || a.closest('button, [role=button]') || !/^https?:$/.test(a.protocol) || a.href.split('#')[0] === location.href.split('#')[0]) return;
+    if (!a || (a.target && a.target !== '_self') || e.ctrlKey || e.metaKey || e.shiftKey || a.closest('button, [role=button]') || !/^https?:$/.test(a.protocol) || a.href.split('#')[0] === location.href.split('#')[0]) return;
     if (loginFields(true, true).fields.some((i) => i.value)) send({ username: '', password: '', unfinished: true });
   }, true);
 

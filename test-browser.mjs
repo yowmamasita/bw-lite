@@ -107,6 +107,7 @@ const FILL = [
   ['company last', `<input id=f1 name=account><input id=company name=login_company><input id=pw type=password name=password>`, [], '#pw', { f1: 'U', company: '', pw: 'P' }],
   ['company_login first', `<input id=company name=company_login><input id=f1 name=kunde><input id=pw type=password name=password>`, [], '#pw', { company: '', f1: 'U', pw: 'P' }],
   ['company account, then phone number', `<input id=company name=account value=acme><input id=f1 type=tel name=phone><input id=pw type=password name=password>`, [], '#pw', { company: 'acme', f1: 'U', pw: 'P' }],
+  ['dialing prefix', `<input id=pre type=tel name=countryCode value=+49><input id=f1 name=mobile inputmode=numeric><input id=pw type=password name=password>`, [], '#pw', { pre: '+49', f1: 'U', pw: 'P' }],
   ['email and phone number', `<input id=f1 type=email name=email><input id=phone type=tel name=phone><input id=pw type=password name=password>`, [], '#pw', { f1: 'U', phone: '', pw: 'P' }],
   ['email and tenant', `<input id=f1 type=email name=email><input id=tenant name=tenant_account><input id=pw type=password name=password>`, [], '#pw', { f1: 'U', tenant: '', pw: 'P' }],
   ['display name', `<input id=f1 type=email name=email><input id=nick name=display_name><input id=pw type=password name=password>`, [], '#pw', { f1: 'U', nick: '', pw: 'P' }],
@@ -127,12 +128,14 @@ const FILL = [
   ['the shown field asks for a recovery code now', `<input id=f1 name=username><input id=f name=credential type=password><button type=button id=go onclick="f.value='';f.type='text'">Next</button>`, [['#f1', 'me'], ['#f', 'x'], '#go'], '#f', { f1: 'me', f: '' }],
   // new passwords
   ['registration, not marked', `<input id=f1 type=email name=email><input id=pw type=password name=password><input id=again type=password name=password_confirm>`, [], '#f1', { f1: '', pw: '', again: '' }],
+  ['reset, not marked', `<input id=pw type=password name=new_password1><input id=f2 type=password name=new_password2>`, [], '#pw', { pw: '', f2: '' }],
   ['change', `<input id=old type=password name=old><input id=pw type=password name=new autocomplete=new-password><input id=again type=password name=again autocomplete=new-password>`, [], '#old', { old: 'P', pw: '', again: '' }],
   ['registration', `<input id=f1 type=email name=email><input id=pw type=password name=password autocomplete=new-password><input id=again type=password name=confirm>`, [], '#f1', { f1: '', pw: '', again: '' }],
   ['reset', `<input id=pw type=password name=new_password autocomplete=new-password>`, [], '#pw', { pw: '' }],
   // codes
   ['one-time-code', `<input id=pw type=password autocomplete=one-time-code>`, [], '#pw', { pw: '' }],
   ['a code from an email', `<input id=f1 name=email_otp>`, [], '#f1', { f1: '' }],
+  ['a code, named the Rails way', `<input id=user_otp_attempt name=user[otp_attempt]>`, [], '#user_otp_attempt', { user_otp_attempt: '' }],
   ['verification code', `<input id=pw type=password name=verificationCode>`, [], '#pw', { pw: '' }],
   ['six digits', `<input id=pw type=password name=code inputmode=numeric maxlength=6><input type=checkbox name=remember>`, [], '#pw', { pw: '' }],
   ['six digits after the username', `<input id=f1 name=username><input id=pw type=password name=pin inputmode=numeric maxlength=6>`, [], '#f1', { f1: '', pw: '' }],
@@ -176,6 +179,9 @@ const PAGES = {
   '/chosenshow': `<form method=post action=/welcome><input name=username value=m1 readonly><input id=pw type=password name=password><button type=button id=show onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;pw.replaceWith(n)">Show</button><button id=go>Sign in</button></form>`,
   '/showold': `<form method=post action=/welcome><input id=user name=username><input id=old type=password name=current><button type=button id=show onclick="const n=old.cloneNode();n.type='text';n.value=old.value;old.replaceWith(n)">Show</button><input id=pw type=password name=password><button id=go>Change</button></form>`,
   '/forgot': `<form method=post action=/welcome><input id=user name=username><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><a id=forgot href=/plain>Forgot password?</a><button id=go>Sign in</button></form>`,
+  '/labelpw': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.value='';pw.type='text';this.id='verify'">Next</button>`,
+  '/step2help': `<form method=post action=/welcome><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><a id=help href=/plain target=_blank>Need help?</a><button id=go>Sign in</button></form>`,
+  '/changecancel': `<form method=post action=/welcome><input id=old type=password name=current_password><input id=pw type=password name=new_password><input id=again type=password name=confirm_password><button id=go>Save</button><button type=button id=cancel onclick="location.assign('/plain')">Cancel</button></form>`,
   '/newsletter': `<form><input id=news type=email name=newsletter></form><div><input id=phone type=tel name=phone><input id=pw type=password name=password><button id=go onclick="history.pushState(0,'','/home')">Sign in</button></div>`,
   '/step2id': `<form method=post action=/welcome><input type=hidden name=user value=48291><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
   '/hiddenplain': `<form method=post action=/welcome><input type=hidden name=username value=bob@fixed><input type=password id=old><input type=password id=pw><button id=go>Change</button></form>`,
@@ -1245,8 +1251,8 @@ test('a recovery code typed into the password field that was shown and emptied i
   await p.close(); await s.close();
 });
 
-test('a password field filled from the vault and reused for a recovery code is no password any more', async () => {
-  const s = await popupTab(), p = await visit(url('site', '/label'));
+for (const page of ['/label', '/labelpw']) test(`a password field filled from the vault and reused for a recovery code is no password any more: ${page}`, async () => {
+  const s = await popupTab(), p = await visit(url('site', page));
   await menuOf(p, '#user');
   await clickInMenu(p);
   await until('the fill', async () => (await value(p, '#pw')) === 'pw-ben');
@@ -1261,6 +1267,46 @@ test('a password field filled from the vault and reused for a recovery code is n
   assert.equal(await has(p, 'bwlite-save'), false);
   assert.ok(!JSON.stringify(await storage(s, 'session')).includes('ABCD-EFGH'));
   await p.close(); await s.close();
+});
+
+test('a help page in another tab does not lose the offer of a two-step login', async () => {
+  const p = await visit(url('step', '/step1'));
+  await p.click('#user'); await p.type('helped@step.example');
+  await p.click('#go');
+  await waitAt(p, '/step2');
+  await p.eval(() => { location.href = '/step2help'; });
+  await waitAt(p, '/step2help');
+  await p.click('#pw'); await p.type('pw-helped');
+  await p.press('Escape');
+  await p.click('#show');
+  await p.eval(() => { document.getElementById('help').addEventListener('click', (e) => e.preventDefault()); }); // the click counts, not the tab
+  await p.click('#help');
+  await p.click('#go');
+  await waitAt(p, '/welcome');
+  await bar(p);
+  const w = await reviewSave(p);
+  await shows(w, 'Save the login for helped@step.example?');
+  await button(w, 'Not now');
+  await gone(w);
+  await p.close();
+});
+
+test('Cancel on a filled-in password change offers nothing, Save does', async () => {
+  const s = await popupTab();
+  for (const [how, to, offered] of [['#cancel', '/plain', false], ['#go', '/welcome', true]]) {
+    const p = await visit(url('multi', '/changecancel'));
+    for (const [id, v] of [['#old', 'pw-m1'], ['#pw', 'pw-given-up'], ['#again', 'pw-given-up']]) { await p.click(id); await p.type(v); }
+    await p.press('Escape');
+    await p.click(how);
+    await waitAt(p, to);
+    if (offered) await bar(p);
+    else await sleep(300);
+    assert.equal(await has(p, 'bwlite-save'), offered);
+    assert.equal(JSON.stringify(await storage(s, 'session')).includes('pw-given-up'), offered);
+    if (offered) { const w = await reviewSave(p); await button(w, 'Not now'); await gone(w); }
+    await p.close();
+  }
+  await s.close();
 });
 
 test('leaving by "Forgot password?" after Show offers nothing', async () => {
@@ -2326,6 +2372,26 @@ test('passkey: a window opened on a stale vault shows what the sync brings', asy
   assert.equal(await w.eval(() => document.activeElement.textContent), 'Use');
   await w.press('Enter');
   assert.ok((await answer(p)).real);
+  await gone(w);
+  // two that look the same, and the sync removes the one in focus: the other one must not get the focus
+  const twin = await addCipher(ben, { name: 'Late', username: 'late', uris: ['https://hidden.example'] }), [cred] = ben.ciphers.get(id).login.fido2Credentials;
+  ben.ciphers.get(twin).login.fido2Credentials = [{ ...cred, credentialId: await bw.encrypt(crypto.randomUUID(), ben.key) }];
+  await reload(s);
+  await button(s, 'sync');
+  await until('the twin', async () => JSON.stringify(await storage(s, 'session')).includes(twin));
+  await s.eval(async () => { const { accounts } = await chrome.storage.local.get('accounts'); await chrome.storage.local.set({ accounts: accounts.map((a) => ({ ...a, lastSync: 1 })) }); });
+  const last = new Promise((r) => (release = r));
+  server.delay = (path) => path === '/api/sync' && last;
+  ben.ciphers.delete(twin);
+  w = await nextWindow('#pk=', () => start(p, GET));
+  await until('both', () => w.eval(() => [...document.querySelectorAll('button')].filter((x) => x.textContent === 'Use').length === 2));
+  await w.eval(() => { const x = [...document.querySelectorAll('button')].find((y) => y.textContent === 'Use'); x.focus(); window.before = x; });
+  release();
+  await until('one to be left', () => w.eval(() => [...document.querySelectorAll('button')].filter((x) => x.textContent === 'Use').length === 1));
+  server.delay = null;
+  assert.notEqual(await w.eval(() => document.activeElement.textContent), 'Use');
+  await button(w, 'Cancel');
+  await answer(p);
   await gone(w);
   await p.close();
   await reload(s);

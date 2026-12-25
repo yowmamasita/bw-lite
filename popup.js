@@ -375,10 +375,10 @@ function refreshView() {
   const target = document.getElementById('target')?.value;
   // the focused button again, by what its row says; not where two say the same
   const says = (e) => `${e.closest('.row')?.textContent}\n${e.textContent}`, focused = document.activeElement?.closest('button'), was = focused && says(focused);
+  const same = () => (was ? [...app.querySelectorAll('button')].filter((e) => says(e) === was) : []), one = same().length === 1;
   passkeyView();
   if (target) document.getElementById('target').value = target;
-  const same = was ? [...app.querySelectorAll('button')].filter((e) => says(e) === was) : [];
-  if (same.length === 1) same[0].focus();
+  if (one && same().length === 1) same()[0].focus();
   return true;
 }
 
