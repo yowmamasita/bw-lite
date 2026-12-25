@@ -513,86 +513,116 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
   assert.equal(sessionStore.data.get('pending:12')?.offer?.username, 'after-restart');
   assert.ok(sessionStore.data.get('n:list'), 'and the vault is open');
 }
-{ // a masked code after a password, and an account chooser
+{ // What is offered to be saved, as background.js describes it. Each row starts afresh; the result is what the next page shows.
+  const A = { id: 'A', username: 'alice', password: 'pw-a' }, B = { id: 'B', username: 'bob', password: 'pw-b' };
+  const next = 'next', wait = 'wait'; // the page moved on; more than a minute passed
+  const send = (username, password, more) => ({ username, password, ...more }), change = (username, old, password) => send(username, password, { old });
+  const unfinished = send('', '', { unfinished: true }), unclear = send('', '1234', { unsure: true });
+  const none = null, add = (username, password) => `add ${username} ${password}`, update = (ids, password) => `update ${ids} ${password}`;
+  const rows = [
+    // a sign-in with its username
+    ['new site', [], [send('alice', 'x')], add('alice', 'x')],
+    ['new site, no username', [], [send('', 'x')], add('', 'x')],
+    ['another username', [A], [send('carol', 'x')], add('carol', 'x')],
+    ['a new password', [A, B], [send('alice', 'x')], update('A', 'x')],
+    ['the case of a username', [A], [send('Alice', 'x')], update('A', 'x')],
+    ['the saved password', [A], [send('alice', 'pw-a')], none],
+    ["someone else's password, with the username", [A, B], [send('alice', 'pw-b')], update('A', 'pw-b')],
+    ['two logins with one username', [A, { ...A, id: 'A2', password: 'pw-2' }], [send('alice', 'x')], update('A,A2', 'x')],
+    ['one of them has the password', [A, { ...A, id: 'A2', password: 'pw-2' }], [send('alice', 'pw-2')], none],
+    ['a read-only login', [{ ...A, edit: false }], [send('alice', 'x')], none],
+    ['one of two is read-only', [{ ...A, edit: false }, { ...A, id: 'A2' }], [send('alice', 'x')], update('A2', 'x')],
+    // without
+    ['no username, one saved', [A], [send('', 'x')], none],
+    ['no username, a saved password', [A, B], [send('', 'pw-b')], none],
+    // two steps
+    ['two steps', [A], [send('alice', ''), send('', 'x')], update('A', 'x')],
+    ['two steps, new', [A], [send('carol', ''), next, send('', 'x')], add('carol', 'x')],
+    ['two steps, too slow', [A], [send('bob', ''), wait, send('', 'x')], none],
+    ["two steps, someone else's password filled", [A, B], [send('alice', ''), next, send('', 'pw-b')], none],
+    ['two steps, corrected username', [A, B], [send('alice', ''), send('bob', ''), send('', 'x')], update('B', 'x')],
+    ['only a username', [A], [send('alice', '')], none],
+    // again
+    ['a second try', [A], [send('alice', 'typo'), send('alice', 'x')], update('A', 'x')],
+    ['a second try, saved', [A], [send('alice', 'typo'), send('alice', 'pw-a')], none],
+    ['a second try on a new page, saved', [A], [send('alice', 'typo'), next, send('alice', 'pw-a')], none],
+    ['a corrected username', [], [send('typo', 'x'), send('alice', 'x')], add('alice', 'x')],
+    ['a password on its own after an offer', [A], [send('alice', 'x'), next, send('', 'y')], none],
+    ['a username after an offer', [A, B], [send('alice', 'x'), next, send('bob', ''), send('', 'y')], update('B', 'y')],
+    // on one page, a chooser may have switched to someone else
+    ['a password on its own after a failed one', [A], [send('alice', 'typo'), send('', 'y')], none],
+    ['typed on after a click on Show', [A], [send('alice', ''), send('', '12'), send('', '123456')], none],
+    ['typed on after a click on Show, new', [], [send('carol', ''), send('', '12'), send('', '123456')], add('carol', '123456')],
+    ['words typed on after a click on Show', [A], [send('alice', ''), send('', 'long'), send('', 'longer')], update('A', 'longer')],
+    // change-password forms
+    ['old and new', [A, B], [change('', 'pw-a', 'x')], update('A', 'x')],
+    ['new one is used elsewhere', [A, B], [change('', 'pw-a', 'pw-b')], update('A', 'pw-b')],
+    ['old one of two', [A, { ...B, password: 'pw-a' }], [change('', 'pw-a', 'x')], update('A,B', 'x')],
+    ['old one of two, named', [A, { ...B, password: 'pw-a' }], [change('bob', 'pw-a', 'x')], update('B', 'x')],
+    ["old one is another's", [A, B], [change('bob', 'pw-a', 'x')], none],
+    ['old one is not saved', [A], [change('', 'outdated', 'x')], none],
+    ['typed twice is not old and new', [A], [change('carol', 'x', 'x')], add('carol', 'x')],
+    ['typed twice, no username', [A], [change('', 'x', 'x')], none],
+    // unfinished and unclear
+    ['taken back', [A], [change('', 'pw-a', 'draft'), unfinished], none],
+    ['taken back, then done', [A], [change('', 'pw-a', 'draft'), unfinished, change('', 'pw-a', 'x')], update('A', 'x')],
+    ['taken back, username still there', [A], [send('alice', 'typo'), send('alice', '', { unfinished: true })], none],
+    ['unfinished after a username', [A], [send('alice', ''), unfinished, send('', 'x')], update('A', 'x')],
+    ['unclear', [A], [send('alice', 'x'), unclear], none],
+    ['unclear, then a password on its own', [A], [send('alice', 'x'), unclear, send('', 'y')], none],
+    ['unclear, then with a username', [A], [unclear, send('alice', 'y')], update('A', 'y')],
+    // one-time codes
+    ['code in a text field', [A], [send('alice', 'x'), send('123456', '', { guess: true })], update('A', 'x')],
+    ['code beside the username', [A], [send('alice', 'x'), send('alice', '')], update('A', 'x')],
+    ['masked code', [A], [send('alice', 'x'), send('', '123456')], none],
+    ['masked code beside the username', [A], [send('alice', 'x'), send('alice', '123456')], none],
+    ['masked code after the saved password', [A], [send('alice', 'pw-a'), send('', '123456')], none],
+    ['masked code after an offer', [], [send('carol', 'x'), next, send('carol', '123456')], none],
+    ['masked code, a PIN is saved', [{ ...A, password: '1234' }], [send('alice', 'x'), send('alice', '123456')], none],
+    ['masked code, half typed at a click on Show', [A], [send('alice', 'x'), next, send('alice', '12'), send('alice', '123456')], none],
+    ['a PIN for a PIN', [{ ...A, password: '1234' }], [send('alice', '9876')], update('A', '9876')],
+    ['a new PIN', [], [send('carol', '9876')], add('carol', '9876')],
+  ];
   await localStore.set({ accounts: [{ id: 'm', label: 'M' }] });
-  await sessionStore.clear();
-  await sessionStore.set({ 'm:key': testSessionKey, 'm:list': JSON.stringify([{ id: 'm1', name: 'M', username: 'alice', password: 'real-pw', uris: ['https://two.example'] }]) });
-  const send = (username, password, old) => sendRuntime({ bwliteSubmit: { username, password, old } }, { tab: { id: 13 }, frameId: 0, url: 'https://two.example/login' });
-  const pending = () => sessionStore.data.get('pending:13')?.offer;
-  const offers = () => [...sessionStore.data].filter(([k]) => k.startsWith('save:')).map(([, r]) => r.password);
+  const tab = { tab: { id: 13 }, frameId: 0, url: 'https://two.example/login' };
   const moved = () => tabUpdates[0](13, { status: 'complete' }, { id: 13, url: 'https://two.example/next', status: 'complete' });
-  await send('alice', 'real-pw');
-  await send('', '123456');
-  assert.equal(pending(), undefined, 'a code after the saved password is not a new password');
-  await send('alice', '123456');
-  assert.equal(pending(), undefined, 'also with the username still there');
-  await send('alice', 'changed-pw');
-  await send('', '123456');
-  assert.equal(pending(), undefined, 'digits after another password: a code or a PIN, so nothing is offered');
-  await sessionStore.remove('pending:13');
-  await send('', 'bobs-pw');
-  assert.equal(pending(), undefined, 'a password without a username is not given to the only login saved');
-  await send('', 'new-pw', 'real-pw');
-  assert.deepEqual([pending().id, pending().password], ['m1', 'new-pw'], 'unless its old password is there, too');
-  await sessionStore.set({ 'm:list': JSON.stringify([{ id: 'm1', name: 'M', username: 'alice', password: 'real-pw', uris: ['https://two.example'] },
-    { id: 'm2', name: 'M', username: 'bob', password: 'real-pw', uris: ['https://two.example'] }]) });
-  await send('bob', 'new-pw', 'real-pw');
-  assert.deepEqual(pending().choices.map((c) => c.username), ['bob'], 'two logins with one password: the form names one');
-  await sessionStore.remove('pending:13');
-  await send('', 'new-pw', 'real-pw');
-  assert.deepEqual(pending().choices.map((c) => c.username), ['alice', 'bob'], 'or it is asked');
-  await sessionStore.remove('pending:13');
-  await sessionStore.set({ 'm:list': JSON.stringify([{ id: 'm1', name: 'M', username: 'alice', password: 'real-pw', uris: ['https://two.example'] },
-    { id: 'm2', name: 'M', username: 'bob', password: 'outdated', uris: ['https://two.example'] }]) });
-  await send('bob', 'new-pw', 'real-pw');
-  assert.equal(pending(), undefined, "bob's old password is saved for alice only: neither is updated");
-  await sessionStore.remove('pending:13');
-  await send('carol', 'twice', 'twice');
-  assert.deepEqual([pending().kind, pending().username], ['add', 'carol'], 'a new password typed twice is no old one');
-  await sessionStore.remove('pending:13');
+  const offers = () => [...sessionStore.data].filter(([k]) => k.startsWith('save:')).map(([, r]) => r);
+  const fresh = async (saved) => {
+    await sessionStore.clear();
+    await sessionStore.set({ 'm:key': testSessionKey, 'm:list': JSON.stringify(saved.map((i) => ({ name: 'M', uris: ['https://two.example'], ...i }))) });
+  };
+  for (const [name, saved, steps, expected] of rows) {
+    await fresh(saved);
+    for (const step of steps) {
+      if (step === next) await moved();
+      else if (step === wait) await sessionStore.set({ 'pending:13': { ...sessionStore.data.get('pending:13'), at: Date.now() - 61e3 } });
+      else await sendRuntime({ bwliteSubmit: step }, tab);
+    }
+    await moved();
+    const all = offers().map((o) => `${o.kind} ${o.kind === 'add' ? o.username : o.choices.map((c) => c.id)} ${o.password}`);
+    assert.deepEqual(all, expected ? [expected] : [], `save offers: ${name}`);
+  }
+  // a window reviewing the first try closes with the second, also when only the username was wrong
+  for (const second of [send('alice', 'right'), send('alicia', 'typo')]) {
+    await fresh([A]);
+    await sendRuntime({ bwliteSubmit: send('alice', 'typo') }, tab);
+    await moved();
+    const [k] = [...sessionStore.data.keys()].filter((x) => x.startsWith('save:'));
+    await sessionStore.set({ [k]: { ...sessionStore.data.get(k), opened: true } });
+    await sendRuntime({ bwliteSubmit: second }, tab);
+    assert.deepEqual(offers(), []);
+  }
   // a redirect page's bar goes away after the next username was already sent
-  await send('typo', 'pw-typo');
+  await fresh([A]);
+  await sendRuntime({ bwliteSubmit: send('typo', 'x') }, tab);
   await moved();
   const gone = sessionStore.data.get('bar:13');
   await new Promise((r) => setTimeout(r, 5));
-  await send('alice', '');
-  await sendRuntime({ bwliteSaveDrop: gone, left: true }, { tab: { id: 13 }, frameId: 0, url: 'https://two.example/login' });
-  assert.deepEqual([sessionStore.data.get('pending:13').username, pending()], ['alice', undefined], 'a newer sign-in is not replaced by the old offer');
+  await sendRuntime({ bwliteSubmit: send('alice', '') }, tab);
+  await sendRuntime({ bwliteSaveDrop: gone, left: true }, tab);
+  assert.equal(sessionStore.data.get('pending:13').username, 'alice', 'a newer sign-in is not replaced by the old offer');
+  await moved();
   assert.deepEqual(offers(), []);
-  await sessionStore.remove('pending:13');
-  await sessionStore.remove('pending:13');
-  await sessionStore.set({ 'm:list': JSON.stringify([{ id: 'm1', name: 'M', username: 'alice', password: '1234', uris: ['https://two.example'] }]) });
-  await send('alice', 'words-now');
-  await send('alice', '123456');
-  assert.equal(pending(), undefined, 'a code after a password, where a PIN is still saved');
-  await sessionStore.set({ 'm:list': JSON.stringify([{ id: 'm1', name: 'M', username: 'alice', password: 'real-pw', uris: ['https://two.example'] }]) });
-  await sessionStore.remove('pending:13');
-  await send('newcomer', 'first-pw');
-  await moved();
-  await send('newcomer', '123456');
-  assert.equal(pending(), undefined, 'a code after a new login was offered');
-  await sessionStore.remove('pending:13');
-  await send('alice', 'changed-pw');
-  await moved();
-  assert.deepEqual(offers(), ['changed-pw']);
-  await send('', 'bobs-pw');
-  await moved();
-  assert.deepEqual(offers(), [], 'a password on its own after an offer may be anyone\'s');
-  await send('alice', 'typo');
-  await moved();
-  const [name] = [...sessionStore.data.keys()].filter((k) => k.startsWith('save:'));
-  await sessionStore.set({ [name]: { ...sessionStore.data.get(name), opened: true } });
-  await send('alice', 'right');
-  assert.deepEqual(offers(), [], 'a second try closes the window reviewing the first');
-  await moved();
-  await send('alicia', 'right');
-  assert.deepEqual(offers(), [], 'also when only the username was wrong');
-  await send('alice', 'wrong-pw');
-  await send('alice', 'real-pw');
-  assert.equal(pending(), undefined, 'the saved password ends it');
-  await send('alice', 'right');
-  await moved();
-  assert.deepEqual(offers(), ['right']);
 }
 console.log('background cache, write, RP, and save-scope checks ok');
 

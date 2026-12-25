@@ -983,7 +983,7 @@ function passkeyView() {
     answer({ result });
   };
   // existing logins for the site that have no passkey yet
-  const rows = vault.filter((i) => bw.matches(i, pageUrl, equiv.get(i.a)) && !i.passkeys).map((i) =>
+  const rows = vault.filter((i) => bw.matches(i, pageUrl, equiv.get(i.a)) && !i.passkeys && i.edit !== false).map((i) =>
     pkRow(i.username || '(no username)', `${i.name}${multi ? ` · ${acct(i.a)?.label}` : ''}`,
       action('Save here', false, async () => save(acct(i.a), await loadItem(i)))));
   const target = multi && h('select', { id: 'target' }, unlocked().map((a) => h('option', { value: a.id }, a.label)));

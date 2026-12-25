@@ -114,17 +114,23 @@ if (!globalThis.bwliteFill) {
   addEventListener('resize', closeMenu);
 
   // --- logins being submitted: background.js offers to save them after the page navigates
+  let last, lastAt = 0;
+  const send = (m) => { // one sign-in is a key press, a click and a submit: the same thing again says nothing new
+    const text = JSON.stringify(m), again = text === last && Date.now() - lastAt < 1000;
+    [last, lastAt] = [text, Date.now()];
+    if (!again) chrome.runtime.sendMessage({ bwliteSubmit: { ...m, href: location.href } }).catch(() => {});
+  };
   function capture() {
     const { all, user, guess } = loginFields(true);
     const fields = all.filter(isPassword), pws = fields.filter((i) => i.value);
-    // a button on a change-password form that isn't filled in yet, or whose repeated password differs (Cancel, Show)
-    if (pws.length && (pws.length < fields.length || (pws.length > 2 && pws.at(-1).value !== pws.at(-2).value))) return;
+    // a button on a form that isn't filled in, or whose repeated password differs (Cancel, Show): takes back what an earlier click sent
+    const unfinished = pws.length < fields.length || (pws.length > 2 && pws.at(-1).value !== pws.at(-2).value);
+    if (unfinished) return send({ username: pws.length ? '' : user?.value.trim() || '', password: '', guess, unfinished });
     const unsure = pws.some(unclear);
     if (!unsure) for (const i of pws) submitted.set(i, i.value);
     const username = user?.value.trim() || '';
     // no password yet: the username step of a two-step login, remembered for the password step
-    if (pws.length || username) chrome.runtime.sendMessage({ bwliteSubmit: { username, password: pws.at(-1)?.value || '', href: location.href, guess, unsure,
-      old: pws.length > 1 ? pws[0].value : undefined } }).catch(() => {});
+    if (pws.length || username) send({ username, password: pws.at(-1)?.value || '', guess, unsure, old: pws.length > 1 ? pws[0].value : undefined });
   }
   document.addEventListener('submit', capture, true);
   document.addEventListener('keydown', (e) => e.key === 'Enter' && e.target instanceof HTMLInputElement && capture(), true);

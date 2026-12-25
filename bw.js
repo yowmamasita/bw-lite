@@ -174,8 +174,9 @@ export async function decryptVault(sync, userKey, prev) {
     try { orgKeys[o.id] = await rsaDecrypt(o.key, priv); } catch (e) { console.warn('Skipping organization', o.id, e); } // its logins fail below; the rest open
   }
   const out = await Promise.all(sync.ciphers.filter((c) => c.type === 1 && !c.deletedDate).map(async (c) => {
-    const old = prev?.get(c.id), viewPassword = c.viewPassword === false ? false : undefined; // undefined keeps the cached JSON small
-    if (old?.rev === c.revisionDate && old.viewPassword === viewPassword) return old; // a permission change leaves revisionDate alone
+    const old = prev?.get(c.id), no = (x) => (x === false ? false : undefined); // undefined keeps the cached JSON small
+    const viewPassword = no(c.viewPassword), edit = no(c.edit);
+    if (old?.rev === c.revisionDate && old.viewPassword === viewPassword && old.edit === edit) return old; // a permission change leaves revisionDate alone
     try {
       const key = c.key ? await decrypt(c.key, orgKeys[c.organizationId] || userKey) : orgKeys[c.organizationId] || userKey;
       const l = c.login || {};
@@ -185,7 +186,7 @@ export async function decryptVault(sync, userKey, prev) {
         Object.fromEntries(await Promise.all(PASSKEY_FIELDS.map(async (k) => [k, await decStr(f[k], key)]))))) : undefined;
       const m = l.uris?.some((u) => u.match != null) ? l.uris.map((u) => u.match) : undefined; // per-URI match type, when any is set
       return { id: c.id, rev: c.revisionDate, raw: c, key, name, notes, username, password, totp, uris, m, passkeys,
-        reprompt: c.reprompt === 1 || undefined, viewPassword };
+        reprompt: c.reprompt === 1 || undefined, viewPassword, edit };
     } catch (e) {
       console.warn('Skipping undecryptable item', c.id, e);
     }

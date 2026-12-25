@@ -108,6 +108,8 @@ const PAGES = {
   '/embed': `<iframe id=f src="/child" width=600 height=300></iframe><script>onmessage=(e)=>e.data==='in'&&history.pushState(0,'','/home')</script>`,
   '/spa': `<div id=app><input id=user name=username><input id=pw type=password><button id=go onclick="history.pushState(0,'','/home');app.remove()">Sign in</button></div>`,
   '/change': `<form method=post action=/welcome><input type=password id=old><input type=password id=pw autocomplete=new-password><input type=password id=again><button id=go>Change</button></form>`,
+  '/change2': `<form method=post action=/welcome><input type=password id=old><input type=password id=pw autocomplete=new-password><button type=button id=show>Show</button><button id=go formnovalidate>Cancel</button></form>`,
+  '/appstep': `<form id=f><input id=user name=username><button id=go onclick="window.pw&&history.pushState(0,'','/home')">Go</button></form><script>f.onsubmit=(e)=>{e.preventDefault();if(!window.pw)f.innerHTML=f.innerHTML.replace('id="user" name="username"','id="pw" type="password"')}</script>`,
   '/reset': `<form method=post action=/welcome><input type=email id=user><input type=password id=pw autocomplete=new-password><input type=password id=again><button id=go formnovalidate>Cancel</button></form>`,
   '/honeypot': `<form><input name=username id=user><input name=email style="position:absolute;left:-9999px" id=trap><input name=x tabindex=-1 id=trap2><input type=password id=pw></form>`,
   '/decoy': `<form><input id=user name=username><input id=pw type=password></form><style>bwlite-menu{opacity:0 !important}</style>`,
@@ -507,6 +509,21 @@ test('shortcut fills the top login, but never a re-prompt one, and survives a st
   let p = await shortcut('site');
   await until('the fill', async () => (await value(p, '#pw')) === 'pw-ben');
   await p.close();
+  // one that only holds a passkey has nothing to fill, even when it was used last
+  const s = await popupTab();
+  const [k, v, used] = await s.eval(async () => {
+    const all = await chrome.storage.session.get(null), { used } = await chrome.storage.local.get('used');
+    const [k, v] = Object.entries(all).find(([k, v]) => k.endsWith(':list') && JSON.parse(v).some((i) => i.password === 'pw-ben'));
+    const list = JSON.parse(v), from = list.find((i) => i.password === 'pw-ben');
+    await chrome.storage.session.set({ [k]: JSON.stringify([...list, { ...from, id: 'only-a-passkey', password: '', passkeys: [{}] }]) });
+    await chrome.storage.local.set({ used: { ...used, [`${k.slice(0, -5)}:only-a-passkey`]: Date.now() + 1e6 } });
+    return [k, v, used];
+  });
+  p = await shortcut('site');
+  await until('the fill past the passkey', async () => (await value(p, '#pw')) === 'pw-ben');
+  await p.close();
+  await s.eval(async ([k, v, used]) => { await chrome.storage.session.set({ [k]: v }); await (used ? chrome.storage.local.set({ used }) : chrome.storage.local.remove('used')); }, [k, v, used]);
+  await s.close();
   p = await shortcut('reprompt');
   await sleep(300);
   assert.equal(await value(p, '#pw'), '');
@@ -764,6 +781,38 @@ test('leaving a half-filled change-password form offers nothing', async () => {
   await waitAt(p, '/welcome');
   await sleep(300);
   assert.equal(await has(p, 'bwlite-save'), false);
+  await p.close();
+});
+
+test('a password change that was filled in, shown and then cleared is not offered', async () => {
+  const p = await visit(url('multi', '/change2'));
+  for (const [id, v] of [['#old', 'pw-m1'], ['#pw', 'pw-draft']]) { await p.click(id); await p.type(v); }
+  await p.press('Escape');
+  await p.click('#show');
+  await p.eval(() => { document.getElementById('pw').value = ''; });
+  await p.click('#go');
+  await waitAt(p, '/welcome');
+  await sleep(300);
+  assert.equal(await has(p, 'bwlite-save'), false);
+  await p.close();
+});
+
+test('one click that is also a submit keeps the offer of a two-step login in a single-page app', async () => {
+  const p = await visit(url('step', '/appstep'));
+  await p.click('#user'); await p.type('eve@app');
+  await p.press('Escape');
+  await p.click('#go');
+  await until('the password step', () => p.eval(() => !!document.getElementById('pw')));
+  await p.click('#pw'); await p.type('pw-eve');
+  await p.press('Escape');
+  await p.click('#go');
+  await bar(p);
+  await sleep(300);
+  assert.equal(await has(p, 'bwlite-save'), true);
+  const w = await reviewSave(p);
+  await shows(w, 'Save the login for eve@app?');
+  await button(w, 'Not now');
+  await gone(w);
   await p.close();
 });
 
@@ -1170,6 +1219,30 @@ test('passkey: a login with a master password re-prompt asks for it', async () =
   await button(w, 'Continue');
   assert.equal((await answer(p)).id, made.id);
   await p.close();
+});
+
+test('passkey: a read-only login is not offered to keep one', async () => {
+  const s = await popupTab();
+  const names = await s.eval(async () => Object.entries(await chrome.storage.session.get(null)).filter(([k]) => k.endsWith(':list')).flatMap(([, v]) => JSON.parse(v)).filter((i) => i.edit === false).map((i) => i.name));
+  assert.deepEqual(names, ['Read only']);
+  const change = (edit) => s.eval(async (e) => { // as if it belonged to this site, too
+    for (const [k, v] of Object.entries(await chrome.storage.session.get(null))) if (k.endsWith(':list')) {
+      const list = JSON.parse(v), i = list.find((x) => x.name === 'Read only');
+      if (i) { i.uris = [e.uri]; i.edit = e.edit; await chrome.storage.session.set({ [k]: JSON.stringify(list) }); }
+    }
+  }, edit);
+  const p = await visit(url('pk', '/plain')), rows = async () => {
+    const w = await nextWindow('#pk=', () => start(p, CREATE));
+    const t = await text(w);
+    await button(w, 'Cancel'); await gone(w); await answer(p);
+    return t.includes('viewer');
+  };
+  await change({ uri: 'https://pk.example' }); // editable: the same login is offered
+  assert.equal(await rows(), true);
+  await change({ uri: 'https://pk.example', edit: false });
+  assert.equal(await rows(), false);
+  await change({ uri: 'https://readonly.example', edit: false });
+  await p.close(); await s.close();
 });
 
 test('passkey: one removed while its re-prompt is open does not sign', async () => {
