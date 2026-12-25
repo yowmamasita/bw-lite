@@ -39,6 +39,8 @@ assert.equal(await kdfHex('correct horse battery staple', 3, 64, 4), 'c187686507
 assert.equal(await kdfHex('correct horse battery staple', 2, 16, 1), '372e697c9cdf776756e46b32d047af8b5d491ba65efd2e399e81b1171b32a5c7');
 assert.equal(await kdfHex('pässwörd 🔑', 6, 32, 3), 'bb654da0ddf401af163bb18f8fe4d648dec9a71d661e25780378f46a8f677d0c');
 assert.equal(await kdfHex('e\u0301', 2, 16, 1), '646978b46957c4a785292e82e976b5a54f2c5c81e06f38955f1d7b8dea53a400');
+assert.deepEqual((await Promise.all([kdfHex('a', 2, 16, 1), kdfHex('b', 3, 17, 4)])), [await kdfHex('a', 2, 16, 1), await kdfHex('b', 3, 17, 4)],
+  'the popup unlocks several accounts at once');
 if (nodeCrypto.argon2Sync) {
   const salt = nodeCrypto.randomBytes(32);
   for (const parallelism of [1, 2, 3, 5, 16]) for (const extra of [0, 7, 131 * parallelism]) for (const iterations of [1, 2, 3]) {
