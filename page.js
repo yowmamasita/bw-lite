@@ -40,13 +40,15 @@
     const t = setTimeout(() => done({ error: { name: 'NotAllowedError', message: 'Timed out' } }),
       Math.min(Math.max(Number(publicKey.timeout) || 300e3, 60e3), 600e3) + 5e3);
     addEventListener('message', on);
-    postMessage({ bwliteReq: id, kind, options: toJSON(publicKey) }, '*');
+    postMessage({ bwliteReq: id, kind, options: publicKey }, '*');
   });
 
   // Passkey autofill (mediation: conditional) stays with the browser.
   const wrap = (kind) => async function (o) {
     if (!o?.publicKey || o.mediation === 'conditional') return native[kind](o);
-    const r = await ask(kind, o.publicKey);
+    let options;
+    try { options = toJSON(o.publicKey); } catch { return native[kind](o); } // not something we can read: the browser's to judge
+    const r = await ask(kind, options);
     if (r.fallback) return native[kind](o);
     if (r.error) throw new DOMException(r.error.message, r.error.name);
     return credential(r.result);

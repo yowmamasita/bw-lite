@@ -36,6 +36,8 @@ jobs:
         run: node test.mjs --integration
       - name: Build
         run: ./pack.sh && node test.mjs --package
+      - name: The extension in Chrome and Firefox
+        run: CHROME=$(which google-chrome) FIREFOX=$(which firefox) node test-browser.mjs
       - uses: actions/upload-artifact@v7
         with:
           name: dist

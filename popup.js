@@ -303,9 +303,12 @@ const failures = (todo, res) =>
 
 // Sync button / Ctrl+S, refreshStale() on open, and an account with no local data yet. Unchanged items aren't decrypted again.
 // The download runs outside the state lock so background.js (autofill, badge) isn't blocked while it waits on the network.
+let writes = 0; // logins saved or deleted here
 const syncAccount = async (a) => {
   if (acct(a.id) !== a || !keys[a.id]) return;
+  const before = writes;
   const sync = await bw.api(sess(a), '/sync');
+  if (writes !== before) return syncAccount(a); // this answer may predate the save and would undo it here
   return accountTask(a, () => syncAccountNow(a, sync));
 };
 async function syncAccountNow(a, sync) {
@@ -352,7 +355,7 @@ async function syncAll() {
   merge();
   vaultView();
   const problems = failures(todo, res);
-  if (problems) throw new Error(problems);
+  if (problems) status(problems); // vaultView() replaced the element run() would write to
 }
 
 function loginView() {
@@ -572,6 +575,7 @@ async function deleteItem(item) {
   const a = acct(item.a);
   if (!a || !keys[a.id]) return;
   await bw.deleteCipher(sess(a), item.id); // outside the lock, like syncAccount
+  writes++;
   await accountTask(a, async () => {
     if (acct(a.id) !== a || !keys[a.id]) return;
     const p = `${a.id}:`;
@@ -597,9 +601,10 @@ async function saveItem(a, item, value, authorize = async () => true) {
   try {
     raw = await bw.saveCipher(sess(a), keys[a.id], item, value); // outside the lock, like syncAccount
   } catch (e) {
-    if (/\(409\)/.test(e?.message || '')) throw new Error('Login changed elsewhere; sync and try again');
+    if (/\(409\)|out of date/i.test(e?.message || '')) throw new Error('Login changed elsewhere; sync and try again');
     throw e;
   }
+  writes++;
   await accountTask(a, async () => {
     if (!await authorize()) return;
     const sessionKey = await session.get(`${a.id}:key`);
@@ -619,6 +624,7 @@ function status(msg) {
 async function copy(btn, text) {
   await navigator.clipboard.writeText(text);
   const old = btn.textContent;
+  if (old === 'Copied') return; // clicked again: the first click's timer restores the label
   btn.textContent = 'Copied';
   setTimeout(() => (btn.textContent = old), 1000);
 }
@@ -642,7 +648,11 @@ async function fill(item, confirmed) {
 }
 
 function totpButton(item) {
-  const b = h('button', { className: 'quiet totp', title: 'Copy TOTP code', onclick: async () => copy(b, (await bw.totp(item.totp)).code) });
+  const b = h('button', { className: 'quiet totp', title: 'Copy TOTP code', onclick: async () => {
+    const send = async () => copy(b, (await bw.totp(item.totp)).code);
+    return item.reprompt ? repromptView(item, () => send().then(() => status('Code copied'))) : send();
+  } });
+  if (item.reprompt) return (b.textContent = 'TOTP'), b; // like the password: not shown
   const tick = () => bw.totp(item.totp).then((t) => (b.textContent = `${t.code} · ${t.remaining}s`), () => (b.textContent = 'bad TOTP'));
   tick();
   b._tick = tick;
@@ -769,10 +779,11 @@ function editView(item) {
       e.preventDefault();
       if (readOnly) return;
       run(btn, err, async () => {
-        if (totp.value.trim()) await bw.totp(totp.value.trim()); // reject a bad secret before saving it
+        const secret = totp.value.trim();
+        if (secret && secret !== item?.totp?.trim()) await bw.totp(secret); // reject a bad new secret; one we can't read (Steam) stays editable
         const a = acct(item?.a || (target ? target.value : unlocked()[0].id));
         if (!await saveItem(a, item, {
-          name: name.value.trim(), username: user.value, password: hidden && !pass.value ? item.password : pass.value, totp: totp.value.trim(), notes: notes.value,
+          name: name.value.trim(), username: user.value, password: hidden && !pass.value ? item.password : pass.value, totp: secret, notes: notes.value,
           uris: uris.value.split('\n').map((u) => u.trim()).filter(Boolean),
         })) throw new Error('Vault locked or removed before the save finished');
         vaultView();
@@ -852,7 +863,7 @@ async function fitWindow() {
   } catch {}
 }
 
-// ponytail: user verification is the unlocked vault plus this click; there is no extra master password prompt.
+// ponytail: user verification is the unlocked vault plus this click, and the master password for a re-prompt login.
 function passkeyView() {
   const { kind, rpId, origin, options: o } = pk;
   const err = h('p', { className: 'err' });
@@ -886,12 +897,13 @@ function passkeyView() {
     // a non-empty allow list stays a restriction even when all its entries are of an unknown type
     const rows = mine.filter((m) => !o.allowCredentials?.length || allow.has(m.id)).map(({ i, p }) =>
       pkRow(p.userName || i.username || '(no username)', `${i.name}${multi ? ` · ${acct(i.a)?.label}` : ''}`,
-        action('Use', true, async () => {
-          const result = await bw.passkeyGet(p, o, origin);
-          if (!await authorized(i.a)) return answer(CANCEL);
-          await markUsed(i);
-          answer({ result });
-        })));
+        action('Use', true, async () => (i.reprompt ? repromptView(i, () => sign(i, p)) : sign(i, p)))));
+    async function sign(i, p) {
+      const result = await bw.passkeyGet(p, o, origin);
+      if (!await authorized(i.a)) return answer(CANCEL);
+      await markUsed(i);
+      answer({ result });
+    }
     return show('Sign in with passkey', rows.length ? `Passkeys for ${rpId}:` : `No passkey for ${rpId} in BW Lite.`, rows);
   }
 
@@ -910,7 +922,7 @@ function passkeyView() {
     answer({ result });
   };
   // existing logins for the site that have no passkey yet
-      const rows = vault.filter((i) => bw.matches(i, pageUrl, equiv.get(i.a)) && !i.passkeys).map((i) =>
+  const rows = vault.filter((i) => bw.matches(i, pageUrl, equiv.get(i.a)) && !i.passkeys).map((i) =>
     pkRow(i.username || '(no username)', `${i.name}${multi ? ` · ${acct(i.a)?.label}` : ''}`,
       action('Save here', false, async () => save(acct(i.a), await loadItem(i)))));
   const target = multi && h('select', {}, unlocked().map((a) => h('option', { value: a.id }, a.label)));

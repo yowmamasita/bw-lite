@@ -169,9 +169,12 @@ const collator = new Intl.Collator();
 export async function decryptVault(sync, userKey, prev) {
   const priv = sync.profile.privateKey && (await decrypt(sync.profile.privateKey, userKey));
   const orgKeys = {};
-  for (const o of sync.profile.organizations || []) if (o.key) orgKeys[o.id] = await rsaDecrypt(o.key, priv);
+  for (const o of sync.profile.organizations || []) if (o.key) {
+    try { orgKeys[o.id] = await rsaDecrypt(o.key, priv); } catch (e) { console.warn('Skipping organization', o.id, e); } // its logins fail below; the rest open
+  }
   const out = await Promise.all(sync.ciphers.filter((c) => c.type === 1 && !c.deletedDate).map(async (c) => {
-    if (prev?.get(c.id)?.rev === c.revisionDate) return prev.get(c.id);
+    const old = prev?.get(c.id), viewPassword = c.viewPassword === false ? false : undefined; // undefined keeps the cached JSON small
+    if (old?.rev === c.revisionDate && old.viewPassword === viewPassword) return old; // a permission change leaves revisionDate alone
     try {
       const key = c.key ? await decrypt(c.key, orgKeys[c.organizationId] || userKey) : orgKeys[c.organizationId] || userKey;
       const l = c.login || {};
@@ -181,7 +184,7 @@ export async function decryptVault(sync, userKey, prev) {
         Object.fromEntries(await Promise.all(PASSKEY_FIELDS.map(async (k) => [k, await decStr(f[k], key)]))))) : undefined;
       const m = l.uris?.some((u) => u.match != null) ? l.uris.map((u) => u.match) : undefined; // per-URI match type, when any is set
       return { id: c.id, rev: c.revisionDate, raw: c, key, name, notes, username, password, totp, uris, m, passkeys,
-        reprompt: c.reprompt === 1 || undefined, viewPassword: c.viewPassword === false ? false : undefined }; // undefined keeps the cached JSON small
+        reprompt: c.reprompt === 1 || undefined, viewPassword };
     } catch (e) {
       console.warn('Skipping undecryptable item', c.id, e);
     }
@@ -234,6 +237,7 @@ export const deleteCipher = (s, id) => api(s, `/ciphers/${id}/delete`, 'PUT');
 const psl = (() => {
   const exact = new Set(), wildcard = new Set(), exception = new Set();
   const idna = (rule) => {
+    if (/^[\x21-\x7e]+$/.test(rule)) return rule.toLowerCase(); // nearly all of them; building 10,000 URLs is slow
     const prefix = rule.startsWith('!') ? '!' : rule.startsWith('*.') ? '*.' : '';
     const body = rule.slice(prefix === '!' ? 1 : prefix === '*.' ? 2 : 0);
     try { return `${prefix}${new URL(`https://${body}`).hostname.toLowerCase().replace(/\.$/, '')}`; } catch { return rule.toLowerCase(); }

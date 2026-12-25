@@ -283,6 +283,7 @@ assert.equal(JSON.stringify(bridgePosts.at(-1).m), JSON.stringify({ bwliteRes: '
 console.log('bridge boundary checks ok');
 
 // Minimal Chrome storage/runtime harness for service-worker regressions; no browser or Docker is needed.
+let windowClosed;
 const changesListeners = [], runtimeListeners = [], tabUpdates = [], sentTabs = [], createdWindows = [];
 const makeArea = (area) => {
   const data = new Map();
@@ -308,7 +309,7 @@ globalThis.chrome = {
     sendMessage: async (...args) => sentTabs.push(args),
     onUpdated: { addListener: (fn) => tabUpdates.push(fn) }, onRemoved: { addListener: () => {} },
   },
-  windows: { create: async (o) => createdWindows.push(o), update: async () => {} },
+  windows: { create: async (o) => ({ id: createdWindows.push(o) }), update: async () => {}, onRemoved: { addListener: (fn) => (windowClosed = fn) } },
   runtime: { onMessage: { addListener: (fn) => runtimeListeners.push(fn) } },
   scripting: { executeScript: async () => [] },
 };
@@ -394,6 +395,12 @@ await sendRuntime({ bwliteReq: 'rp-cable', kind: 'get', options: { challenge: 'c
 await sendRuntime({ bwliteReq: 'rp-noparams', kind: 'create', options: create({ pubKeyCredParams: [] }) },
   { origin: 'https://login.github.io', tab: { id: 5 }, url: 'https://login.github.io/' });
 assert.equal(createdWindows.length, windowsBeforeL3 + 2, 'unknown transports and empty pubKeyCredParams open BW Lite');
+const pending = () => [...sessionStore.data.values()].filter((v) => v?.tabId === 5).length;
+assert.equal(pending(), 1);
+await windowClosed(createdWindows.length + 100); // some other window
+assert.equal(pending(), 1);
+await windowClosed(createdWindows.length); // tab 5's
+assert.equal(pending(), 0, 'closing a passkey window frees its tab');
 for (const k of sessionStore.data.keys()) if (k.startsWith('pk:')) sessionStore.data.delete(k);
 const before = sentTabs.length;
 await sendRuntime({ bwliteSubmit: { username: 'alice', password: '' } }, { tab: { id: 7 }, url: 'https://one.example/login' });
@@ -872,6 +879,8 @@ assert.equal(c.fields.length, 1, 'custom field kept');
 assert.equal(new TextDecoder().decode(await bw.decrypt(c.passwordHistory[0].password, r.userKey)), 'pw1');
 assert.equal(new TextDecoder().decode(await bw.decrypt(c.login.uris[1].uriChecksum, r.userKey)),
   bw.b64(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('https://login.example.org'))));
+await assert.rejects(bw.saveCipher(s, r.userKey, { ...vault[0], raw: { ...c, revisionDate: '2020-01-01T00:00:00.000000Z' } }, { ...vault[0], password: 'clobber' }), /out of date/i,
+  'the server refuses an edit of an old revision, in the words popup.js looks for');
 console.log('create + edit ok (custom field kept, password history, uri checksum)');
 
 // Passkey saved into the login survives the round trip through the server and still signs

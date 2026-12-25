@@ -1,0 +1,1123 @@
+// Runs the built extension in a real Chrome or Firefox against a fake vault server and fake sites, all in this process.
+//   ./pack.sh && CHROME=/path/to/chrome node test-browser.mjs      (Chrome for Testing, Chromium or Chrome)
+//   ./pack.sh && FIREFOX=/path/to/firefox node test-browser.mjs      (both at once run side by side)
+// Needs openssl for a throwaway certificate. ONLY=<words> runs the matching tests; HEADFUL=1 shows the browser.
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import nodeCrypto from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import http from 'node:http';
+import https from 'node:https';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import * as bw from './bw.js';
+
+if (!process.env.CHROME && !process.env.FIREFOX) throw new Error('set CHROME and/or FIREFOX to a browser binary');
+if (process.env.CHROME && process.env.FIREFOX) { // each in its own process, at the same time
+  const codes = await Promise.all(['CHROME', 'FIREFOX'].map((other) => new Promise((done) =>
+    spawn(process.execPath, [import.meta.filename], { stdio: 'inherit', env: { ...process.env, [other]: '' } }).on('exit', done))));
+  process.exit(codes.every((c) => c === 0) ? 0 : 1);
+}
+const dir = await mkdtemp(join(tmpdir(), 'bwlite-browser-'));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function until(what, check, ms = 6000) {
+  let last;
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(20)) {
+    try { if ((last = await check())) return last; } catch (e) { last = e; }
+  }
+  throw new Error(`timed out waiting for ${what}${last instanceof Error ? `: ${last.message}` : ''}`);
+}
+
+// --- fake Bitwarden server -------------------------------------------------
+
+const users = new Map(); // email -> { password, kdf, key, protectedKey, privateKey, ciphers, code?, domains }
+const server = { delay: null, fail: null, expired: false, log: [] }; // delay(path) -> promise, fail(path) -> { status, body }
+async function addUser(email, password, kdf, more = {}) {
+  const mk = await bw.makeMasterKey(password, email, kdf), key = crypto.getRandomValues(new Uint8Array(64));
+  const rsa = await crypto.subtle.generateKey({ name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-1' }, true, ['encrypt', 'decrypt']);
+  const user = { email, kdf, key, hash: await bw.passwordHash(mk, password), protectedKey: await bw.encrypt(key, await bw.stretch(mk)),
+    privateKey: await bw.encrypt(new Uint8Array(await crypto.subtle.exportKey('pkcs8', rsa.privateKey)), key), ciphers: new Map(), domains: {}, orgs: [], publicKey: rsa.publicKey, ...more };
+  users.set(email, user);
+  return user;
+}
+let clock = Date.now();
+const revision = () => new Date(clock += 1000).toISOString();
+async function addCipher(user, { name, username = '', password = '', totp = '', notes = '', uris = [], match, key = user.key, ...raw }) {
+  const e = (x) => (x ? bw.encrypt(x, key) : null), id = crypto.randomUUID();
+  user.ciphers.set(id, { id, type: 1, revisionDate: revision(), deletedDate: null, edit: true, viewPassword: true, reprompt: 0, name: await e(name), notes: await e(notes), ...raw,
+    login: { username: await e(username), password: await e(password), totp: await e(totp), uris: await Promise.all(uris.map(async (u) => ({ uri: await e(u), match: match ?? null }))) } });
+  return id;
+}
+const decrypted = (user) => bw.decryptVault({ profile: { privateKey: user.privateKey }, ciphers: [...user.ciphers.values()].filter((c) => !c.organizationId) }, user.key);
+const jwt = (email) => `x.${Buffer.from(JSON.stringify({ sub: email })).toString('base64url')}.x`;
+const body = async (q) => { let s = ''; for await (const c of q) s += c; return s; };
+
+async function vaultServer(q, r) {
+  const text = await body(q), path = new URL(q.url, 'http://x').pathname;
+  const send = (status, j) => { r.writeHead(status, { 'Content-Type': 'application/json' }); r.end(j === undefined ? '' : JSON.stringify(j)); };
+  server.log.push(`${q.method} ${path}`);
+  const snapshot = path === '/api/sync' && users.get(JSON.parse(Buffer.from((q.headers.authorization || '').split('.')[1] || 'e30', 'base64url')).sub);
+  const synced = snapshot && { profile: { privateKey: snapshot.privateKey, organizations: snapshot.orgs }, ciphers: structuredClone([...snapshot.ciphers.values()]), domains: snapshot.domains };
+  await server.delay?.(path);
+  const failure = server.fail?.(path);
+  if (failure) return send(failure.status, failure.body || {});
+  if (path === '/identity/accounts/prelogin') return send(200, users.get(JSON.parse(text).email)?.kdf || { kdf: 0, kdfIterations: 5000 });
+  if (path === '/identity/connect/token') {
+    const f = new URLSearchParams(text);
+    if (f.get('grant_type') === 'refresh_token' && !server.expired) return send(200, { access_token: f.get('refresh_token'), expires_in: 3600 });
+    const user = users.get(f.get('username'));
+    if (user?.hash !== f.get('password')) return send(400, { ErrorModel: { Message: 'Username or password is incorrect. Try again' } });
+    if (user.code && ![user.code, 'remembered'].includes(f.get('twoFactorToken'))) return send(400, { TwoFactorProviders2: { 0: null } });
+    if (user.device && f.get('newDeviceOtp') !== user.device) return send(400, { ErrorModel: { Message: 'New device verification required' } });
+    return send(200, { ...(user.code && { TwoFactorToken: 'remembered' }), access_token: jwt(user.email), refresh_token: jwt(user.email), expires_in: 3600, Key: user.protectedKey });
+  }
+  if (synced) return send(200, synced);
+  const user = users.get(JSON.parse(Buffer.from(q.headers.authorization.split('.')[1], 'base64url')).sub);
+  const [, id, action] = path.match(/^\/api\/ciphers(?:\/([\w-]+))?(?:\/(\w+))?$/) || [];
+  const stored = user.ciphers.get(id);
+  if (action === 'delete') return stored.deletedDate = revision(), send(200);
+  const j = JSON.parse(text);
+  if (stored && j.lastKnownRevisionDate !== stored.revisionDate) { // what Vaultwarden and Bitwarden answer
+    return send(400, { message: 'The client copy of this cipher is out of date. Resync the client and try again.' });
+  }
+  const cipher = { edit: true, viewPassword: true, deletedDate: null, ...stored, ...j, id: id || crypto.randomUUID(), revisionDate: revision() };
+  user.ciphers.set(cipher.id, cipher);
+  return send(200, cipher);
+}
+
+// --- fake sites ------------------------------------------------------------
+
+const PAGES = {
+  '/login': `<form method=post action=/welcome><input name=search type=search><input id=user name=username><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
+  '/welcome': `<h1>Welcome</h1><button id=any>Anything</button>`,
+  '/plain': `<h1>Nothing to fill</h1><button id=any>Anything</button>`,
+  '/step1': `<form method=post action=/step2><input id=user type=email name=email><button id=go>Next</button></form>`,
+  '/step2': `<form method=post action=/welcome><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
+  '/show': `<form method=post action=/welcome><input id=user name=username><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><button id=go>Sign in</button></form>`,
+  '/spa': `<div id=app><input id=user name=username><input id=pw type=password><button id=go onclick="history.pushState(0,'','/home');app.remove()">Sign in</button></div>`,
+  '/change': `<form method=post action=/welcome><input type=password id=old><input type=password id=pw autocomplete=new-password><input type=password id=again><button id=go>Change</button></form>`,
+  '/honeypot': `<form><input name=username id=user><input name=email style="position:absolute;left:-9999px" id=trap><input name=x tabindex=-1 id=trap2><input type=password id=pw></form>`,
+  '/decoy': `<form><input id=user name=username><input id=pw type=password></form><style>bwlite-menu{opacity:0 !important}</style>`,
+};
+function site(q, r) {
+  const u = new URL(q.url, 'http://x'), other = u.searchParams.get('other');
+  q.resume();
+  r.writeHead(200, { 'Content-Type': 'text/html' });
+  if (u.pathname === '/frames') return r.end(`<!doctype html><title>frames</title><iframe id=a src="/login"></iframe><iframe id=b src="${other}"></iframe>`);
+  r.end(`<!doctype html><title>${u.pathname}</title>${PAGES[u.pathname] || ''}`);
+}
+
+execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=example', '-addext', 'subjectAltName=DNS:*.example,DNS:*.site.example',
+  '-keyout', join(dir, 'key.pem'), '-out', join(dir, 'cert.pem')], { stdio: 'ignore' });
+const tls = { key: await readFile(join(dir, 'key.pem')), cert: await readFile(join(dir, 'cert.pem')) };
+const listen = (s) => new Promise((done) => s.listen(0, '127.0.0.1', () => done(s.address().port)));
+const vaultHttp = http.createServer((q, r) => vaultServer(q, r).catch((e) => { console.error('fake server', e); r.destroy(); }));
+const siteHttp = http.createServer(site), siteHttps = https.createServer(tls, site);
+const VAULT = `http://vault.example:${await listen(vaultHttp)}`, insecure = await listen(siteHttp), secure = await listen(siteHttps);
+const url = (host, path = '/login') => `https://${host}.example:${secure}${path}`;
+const plainUrl = (host, path = '/login') => `http://${host}.example:${insecure}${path}`;
+const HOSTS = ['vault', 'site', 'login.site', 'app.site', 'other', 'plain', 'new', 'step', 'show', 'spa', 'never', 'pk', 'frames', 'multi', 'hidden', 'steam', 'locked', 'reprompt', 'many', 'edit'].map((h) => `${h}.example`);
+
+// --- browsers: open(url), pages(), and per page eval(fn, ...args), click(selector), type(text), press(key), close() -----------------
+
+const call = (fn, args) => `(${fn})(...${JSON.stringify(args)})`;
+const KEYS = { Enter: ['Enter', 13, '\r', '\uE007'], Escape: ['Escape', 27, undefined, '\uE00C'], Tab: ['Tab', 9, undefined, '\uE004'] };
+// where to click: the middle of the element, scrolled into view
+const center = (s) => { const e = document.querySelector(s); if (!e) throw new Error(`no ${s}`); e.scrollIntoView({ block: 'nearest' }); const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; };
+
+async function chrome(bin, profile) {
+  const p = spawn(bin, [...(process.env.HEADFUL ? [] : ['--headless=new']), '--remote-debugging-pipe', '--enable-unsafe-extension-debugging', '--no-first-run', '--no-sandbox', '--password-store=basic', '--use-mock-keychain', '--disable-background-networking', '--disable-component-update',
+    '--ignore-certificate-errors', '--host-resolver-rules=MAP *.example 127.0.0.1', '--disable-features=HttpsUpgrades,HttpsFirstBalancedMode', '--window-size=1000,800',
+    `--user-data-dir=${profile}`, 'about:blank'], { stdio: ['ignore', 'ignore', process.env.DEBUG ? 'inherit' : 'ignore', 'pipe', 'pipe'] });
+  let n = 0, buffer = '';
+  const waiting = new Map(), sessions = new Map();
+  const send = (method, params = {}, sessionId) => new Promise((done, fail) => {
+    waiting.set(++n, { done, fail, method, sessionId });
+    p.stdio[3].write(`${JSON.stringify({ id: n, method, params, sessionId })}\0`);
+  });
+  p.stdio[4].setEncoding('utf8').on('data', (d) => {
+    const parts = (buffer + d).split('\0');
+    buffer = parts.pop();
+    for (const m of parts.map((x) => JSON.parse(x))) {
+      const w = waiting.get(m.id);
+      if (m.method === 'Target.detachedFromTarget') { // closed, or a stopped worker
+        for (const [k, x] of waiting) if (x.sessionId === m.params.sessionId) waiting.delete(k), x.fail(new Error('page closed'));
+        for (const [k, x] of sessions) if (x.sessionId === m.params.sessionId) sessions.delete(k);
+      }
+      if (!w) continue;
+      waiting.delete(m.id);
+      m.error ? w.fail(new Error(`${w.method}: ${m.error.message}`)) : w.done(m.result);
+    }
+  });
+  const { id } = await send('Extensions.loadUnpacked', { path: resolve('dist/bw-lite') });
+  const attach = async (targetId) => {
+    if (sessions.has(targetId)) return sessions.get(targetId);
+    const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
+    const cdp = (m, x) => send(m, x, sessionId);
+    if (coverage) await cdp('Profiler.enable'), await cdp('Profiler.startPreciseCoverage', { callCount: false, detailed: true });
+    const evaluate = async (fn, ...args) => {
+      const r = await cdp('Runtime.evaluate', { expression: call(fn, args), awaitPromise: true, returnByValue: true, userGesture: true });
+      if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
+      if (coverage) await cdp('Profiler.takePreciseCoverage').then((c) => coverage.push(...c.result.filter((x) => x.url.startsWith('chrome-extension://'))), () => {});
+      return r.result.value;
+    };
+    const page = {
+      targetId, sessionId, eval: evaluate,
+      async click(selector, at) {
+        const [x, y] = at || await evaluate(center, selector);
+        for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) await cdp('Input.dispatchMouseEvent', { type, x, y, button: type === 'mouseMoved' ? 'none' : 'left', clickCount: 1 });
+      },
+      type: (text) => cdp('Input.insertText', { text }),
+      async press(key) {
+        const [code, keyCode, text] = KEYS[key];
+        await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: keyCode, text });
+        await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: keyCode });
+      },
+      close: () => send('Target.closeTarget', { targetId }).catch(() => {}), cdp,
+      shot: async (file) => writeFile(file, Buffer.from((await cdp('Page.captureScreenshot')).data, 'base64')),
+      front: () => cdp('Page.bringToFront'),
+    };
+    sessions.set(targetId, page);
+    return page;
+  };
+  const targets = async () => (await send('Target.getTargets')).targetInfos;
+  return {
+    name: 'Chrome', base: `chrome-extension://${id}/`,
+    open: async (u) => attach((await send('Target.createTarget', { url: u })).targetId),
+    pages: async () => (await targets()).filter((t) => t.type === 'page'),
+    attach: (t) => attach(t.targetId),
+    worker: () => until('the service worker', async () => { const t = (await targets()).find((x) => x.type === 'service_worker' && x.url.includes(id)); return t && attach(t.targetId); }),
+    async stopWorker() { // as Chrome does with an idle one
+      await (await this.worker()).eval(() => { self.old = true; });
+      const page = await this.open('about:blank'), { sessionId } = await send('Target.attachToTarget', { targetId: page.targetId, flatten: true });
+      await send('ServiceWorker.enable', {}, sessionId);
+      await send('ServiceWorker.stopAllWorkers', {}, sessionId);
+      await page.close();
+      await until('the worker to stop', async () => { // gone, or already started afresh
+        const t = (await targets()).find((x) => x.type === 'service_worker' && x.url.includes(id));
+        return !t || !await (await attach(t.targetId)).eval(() => !!self.old);
+      });
+    },
+    quit: () => new Promise((done) => { p.on('exit', done); send('Browser.close').catch(() => {}); setTimeout(() => p.kill('SIGKILL'), 3000).unref(); }),
+  };
+}
+
+async function firefox(bin, profile) {
+  const uuid = '11111111-2222-4333-8444-555555555555';
+  await writeFile(join(profile, 'user.js'), Object.entries({
+    'extensions.webextensions.uuids': JSON.stringify({ 'bw-lite@bensarmiento.com': uuid }), 'network.dns.localDomains': HOSTS.join(), 'browser.shell.checkDefaultBrowser': false,
+    'datareporting.policy.dataSubmissionEnabled': false, 'browser.aboutwelcome.enabled': false, 'dom.security.https_first': false, 'extensions.webextensions.remote': true,
+    'xpinstall.signatures.required': false, 'app.update.enabled': false, 'dom.disable_open_during_load': false, 'remote.prefs.recommended': true,
+  }).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});\n`).join(''));
+  const p = spawn(bin, [...(process.env.HEADFUL ? [] : ['--headless']), '--no-remote', '--profile', profile, '--remote-debugging-port=0', '--remote-allow-system-access'], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1' } });
+  const endpoint = await new Promise((done, fail) => {
+    let s = '';
+    p.stderr.on('data', (d) => { s += d; if (process.env.DEBUG) process.stderr.write(d); const m = s.match(/WebDriver BiDi listening on (ws:\S+)/); if (m) done(m[1]); });
+    p.on('exit', () => fail(new Error(`Firefox quit: ${s.slice(-500)}`)));
+  });
+  const ws = new WebSocket(`${endpoint}/session`);
+  await new Promise((done, fail) => { ws.onopen = done; ws.onerror = fail; });
+  let n = 0;
+  const waiting = new Map();
+  ws.onmessage = ({ data }) => {
+    const m = JSON.parse(data), w = waiting.get(m.id);
+    if (!w) return;
+    waiting.delete(m.id);
+    m.type === 'error' ? w.fail(new Error(`${w.method}: ${m.message}`)) : w.done(m.result);
+  };
+  const send = (method, params = {}) => new Promise((done, fail) => { waiting.set(++n, { done, fail, method }); ws.send(JSON.stringify({ id: n, method, params })); });
+  await send('session.new', { capabilities: { alwaysMatch: { acceptInsecureCerts: true } } });
+  await send('webExtension.install', { extensionData: { type: 'path', path: resolve('dist/firefox') } });
+  const attach = (context) => {
+    const evaluate = async (fn, ...args) => {
+      const r = await send('script.evaluate', { expression: `(async () => JSON.stringify(await ${call(fn, args)}))()`, target: { context }, awaitPromise: true, userActivation: true });
+      if (r.type === 'exception') throw new Error(r.exceptionDetails.text);
+      return r.result.value === undefined ? undefined : JSON.parse(r.result.value);
+    };
+    const keys = (actions) => send('input.performActions', { context, actions: [{ type: 'key', id: 'k', actions }] });
+    return {
+      targetId: context, eval: evaluate,
+      async click(selector, at) {
+        const [x, y] = (at || await evaluate(center, selector)).map(Math.round);
+        await send('input.performActions', { context, actions: [{ type: 'pointer', id: 'm', actions: [{ type: 'pointerMove', x, y }, { type: 'pointerDown', button: 0 }, { type: 'pointerUp', button: 0 }] }] });
+      },
+      type: (text) => keys([...text].flatMap((value) => [{ type: 'keyDown', value }, { type: 'keyUp', value }])),
+      press: (key) => keys([{ type: 'keyDown', value: KEYS[key][3] }, { type: 'keyUp', value: KEYS[key][3] }]),
+      close: () => send('browsingContext.close', { context }).catch(() => {}),
+      shot: async (file) => writeFile(file, Buffer.from((await send('browsingContext.captureScreenshot', { context })).data, 'base64')),
+      front: () => send('browsingContext.activate', { context }),
+    };
+  };
+  // BiDi may not navigate to extension pages, but the browser's own window can open them
+  const inChrome = async (fn, ...args) => {
+    const [{ context }] = (await send('browsingContext.getTree', { 'moz:scope': 'chrome', maxDepth: 0 })).contexts;
+    const r = await send('script.evaluate', { expression: call(fn, args), target: { context }, awaitPromise: true });
+    if (r.type === 'exception') throw new Error(r.exceptionDetails.text);
+    return r.result.value;
+  };
+  const tree = async () => (await send('browsingContext.getTree', { maxDepth: 0 })).contexts;
+  const openExtension = async (u) => {
+    const before = new Set((await tree()).map((c) => c.context));
+    await inChrome((x) => { gBrowser.selectedTab = gBrowser.addTab(x, { triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal() }); }, u);
+    return attach((await until('the extension tab', async () => (await tree()).find((c) => !before.has(c.context) && c.url === u))).context);
+  };
+  return {
+    name: 'Firefox', inChrome, base: `moz-extension://${uuid}/`,
+    async open(u) {
+      if (u.startsWith('moz-extension:')) return openExtension(u);
+      const { context } = await send('browsingContext.create', { type: 'tab' }); await send('browsingContext.navigate', { context, url: u, wait: 'complete' }); return attach(context); },
+    pages: async () => (await send('browsingContext.getTree', { maxDepth: 0 })).contexts.map((c) => ({ targetId: c.context, url: c.url })),
+    attach: (t) => attach(t.targetId),
+    quit: () => new Promise((done) => { p.on('exit', done); send('browser.close').catch(() => {}); setTimeout(() => p.kill('SIGKILL'), 4000).unref(); }),
+  };
+}
+
+// --- helpers for the extension's own pages -----------------------------------
+
+const coverage = process.env.COVERAGE ? [] : null;
+let b;
+const text = (page) => page.eval(() => document.body.innerText);
+const button = (page, label, nth = 0) => page.eval((l, i) => { const all = [...document.querySelectorAll('button')].filter((x) => x.textContent === l); if (!all[i]) throw new Error(`no button ${l} in: ${document.body.innerText.replace(/\s+/g, ' ').slice(0, 300)}`); all[i].click(); }, label, nth).catch((e) => { if (e.message !== 'page closed') throw e; }); // the click may close its own window
+const shows = (page, words, ms) => until(`“${words}”`, async () => { const t = await text(page); if (!t.toLowerCase().includes(words.toLowerCase())) throw new Error(`page shows: ${t.replace(/\s+/g, ' ').slice(0, 300)}`); return true; }, ms);
+const value = (page, selector) => page.eval((s) => document.querySelector(s)?.value, selector);
+const form = (page, fields) => page.eval((f) => {
+  for (const [label, v] of Object.entries(f)) {
+    const l = [...document.querySelectorAll('label')].find((x) => x.firstChild.textContent.toLowerCase().startsWith(label.toLowerCase()));
+    if (!l) throw new Error(`no field ${label} in: ${document.body.innerText.replace(/\s+/g, ' ').slice(0, 300)}`);
+    l.querySelector('input, textarea, select').value = v;
+  }
+}, fields);
+const popupTab = async () => { const p = await b.open(`${b.base}popup.html`); await until('the popup', () => p.eval(() => !!document.querySelector('main').children.length)); return p; };
+const reload = async (p) => { await p.eval(() => { window.old = true; setTimeout(() => location.reload()); }); await until('the reload', () => p.eval(() => !window.old && !!document.querySelector('main')?.children.length)); };
+const nextWindow = async (part, act) => { // the extension window that act() opens
+  const before = new Set((await b.pages()).map((t) => t.targetId));
+  await act();
+  const t = await until(`a ${part} window`, async () => (await b.pages()).find((x) => !before.has(x.targetId) && x.url.includes(part)));
+  const page = await b.attach(t);
+  await until('its content', () => page.eval(() => !!document.querySelector('main')?.children.length));
+  return page;
+};
+const gone = (page) => until('the window to close', async () => !(await b.pages()).some((t) => t.targetId === page.targetId));
+const visit = async (u) => { const page = await b.open(u); await until(`${u} to load`, () => page.eval((x) => document.readyState === 'complete' && location.href === x, u)); await page.front(); return page; };
+const has = (page, selector) => page.eval((s) => !!document.querySelector(s), selector);
+const menuOf = async (page, selector) => { await page.click(selector); await until('the login menu', () => has(page, 'bwlite-menu')); };
+const clickInMenu = async (page, row = 0) => page.click(null, await page.eval((r) => { const x = document.querySelector('bwlite-menu').getBoundingClientRect(); return [x.left + 30, x.top + 20 + r * 45]; }, row));
+const bar = (page) => until('the save bar', () => has(page, 'bwlite-save'));
+const reviewSave = (page) => nextWindow('#save=', async () => page.click(null, await page.eval(() => { const r = document.querySelector('bwlite-save').getBoundingClientRect(); return [r.left + 50, r.bottom - 25]; })));
+const storage = (page, area) => page.eval((a) => chrome.storage[a].get(null), area);
+const submitLogin = async (page, username, password) => {
+  for (const [s, v] of [['#user', username], ['#pw', password]]) if (v != null) { await page.click(s); await page.type(v); }
+  await page.press('Escape');
+  await page.click('#go');
+};
+const waitAt = (page, path) => until(`${path}`, () => page.eval((x) => location.pathname === x && document.readyState === 'complete', path));
+
+// The real toolbar popup over the page (Chrome only: Firefox has no way to open it from a test).
+const toolbarPopup = async (page) => {
+  await page.front();
+  return nextWindow('popup.html', async () => (await b.worker()).eval(() => chrome.action.openPopup()));
+};
+const noteCopies = (page) => page.eval(() => { window.copied = []; navigator.clipboard.writeText = async (t) => { window.copied.push(t); }; });
+
+const tests = [];
+const test = (name, fn, only) => tests.push({ name, fn, only });
+
+// --- tests: they run in order and share the browser and the two vaults ----------------
+
+const ben = await addUser('ben@site.example', 'master one', { kdf: 1, kdfIterations: 2, kdfMemory: 16, kdfParallelism: 2 });
+const work = await addUser('work@site.example', 'master two', { kdf: 0, kdfIterations: 5000 }, { code: '123456' });
+const T = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
+await addCipher(ben, { name: 'Site', username: 'ben', password: 'pw-ben', totp: T, uris: [url('site', '/')] });
+await addCipher(ben, { name: 'Plain', username: 'plain-user', password: 'pw-plain', totp: T, uris: [plainUrl('plain', '/')] });
+await addCipher(ben, { name: 'Multi', username: 'm1', password: 'pw-m1', uris: ['https://multi.example'] });
+await addCipher(ben, { name: 'Careful', username: 'careful', password: 'pw-careful', totp: T, uris: ['https://reprompt.example'], reprompt: 1 });
+await addCipher(ben, { name: 'Hidden', username: 'hidden-user', password: 'pw-hidden', uris: ['https://hidden.example'], viewPassword: false });
+await addCipher(ben, { name: 'Steam', username: 'gamer', password: 'pw-steam', totp: 'steam://JBSWY3DPEHPK3PXP', uris: ['https://steam.example'] });
+await addCipher(ben, { name: 'Edit me', username: 'editor', password: 'pw-edit', notes: 'a note', uris: ['https://edit.example', 'https://exact.example/x'], match: 3 });
+await addCipher(ben, { name: 'Read only', username: 'viewer', password: 'pw-ro', uris: ['https://readonly.example'], edit: false });
+await addCipher(ben, { name: 'Trashed', username: 'trashed', password: 'x', uris: ['https://site.example'], deletedDate: revision() });
+await addCipher(ben, { name: 'Note', type: 2, uris: [] });
+await addCipher(work, { name: 'Multi work', username: 'm2', password: 'pw-m2', uris: ['https://multi.example'] });
+await addCipher(work, { name: '<img src=x onerror=alert(1)>', username: '<b>bold</b>', password: 'x', uris: ['https://xss.example'] });
+for (let i = 0; i < 60; i++) await addCipher(work, { name: `Bulk ${String(i).padStart(2, '0')}`, username: `bulk${i}`, password: 'x', uris: ['https://bulk.example'] });
+
+test('log in: wrong password, then right', async () => {
+  const p = await popupTab();
+  await form(p, { Server: `${VAULT}/`, Email: ben.email, 'Master password': 'nope', Label: 'Home' });
+  await button(p, 'Log in');
+  await shows(p, 'Username or password is incorrect');
+  await form(p, { 'Master password': 'master one' });
+  await button(p, 'Log in');
+  await shows(p, 'Careful');
+  const t = await text(p);
+  assert.ok(!/trashed/i.test(t), 'trash stays hidden');
+  assert.match(t, /8 logins/); // and neither the secure note nor the trash is counted
+  const { accounts } = await storage(p, 'local');
+  assert.equal(accounts[0].persistKey, undefined);
+  assert.ok(!JSON.stringify(await storage(p, 'local')).includes('pw-ben'), 'nothing decrypted on disk');
+  await p.close();
+});
+
+test('add a second vault with two-step login', async () => {
+  const p = await popupTab();
+  await button(p, 'Vaults');
+  await button(p, 'Add vault');
+  await form(p, { Server: VAULT, Email: work.email, 'Master password': 'master two', Label: 'Work' });
+  await button(p, 'Log in');
+  await shows(p, 'Authenticator code');
+  await form(p, { 'Authenticator code': '000000' });
+  await button(p, 'Log in');
+  await sleep(150);
+  await form(p, { 'Authenticator code': ' 123456 ' });
+  await button(p, 'Log in');
+  await shows(p, '70 logins, first 50 shown');
+  await p.eval(() => { const q = document.getElementById('search'); q.value = 'onerror'; q.dispatchEvent(new Event('input')); });
+  await shows(p, '<img src=x onerror=alert(1)>');
+  assert.equal(await has(p, 'img'), false, 'names are text, never HTML');
+  await p.close();
+});
+
+test('page menu fills on a real click', async () => {
+  const p = await visit(url('site'));
+  await menuOf(p, '#user');
+  assert.equal(await p.eval(() => document.querySelector('bwlite-menu').shadowRoot), null, 'closed to the page');
+  await clickInMenu(p);
+  await until('the fill', async () => (await value(p, '#pw')) === 'pw-ben');
+  assert.equal(await value(p, '#user'), 'ben');
+  assert.equal(await value(p, '[name=search]'), '');
+  assert.equal(await has(p, 'bwlite-menu'), false);
+  await p.close();
+});
+
+test('page menu: Escape and scrolling close it, a scripted click does nothing, other sites and new passwords get none', async () => {
+  const p = await visit(url('site'));
+  await menuOf(p, '#pw');
+  await p.press('Escape');
+  await until('it to close', async () => !await has(p, 'bwlite-menu'));
+  await menuOf(p, '#user');
+  await p.eval(() => { const m = document.querySelector('bwlite-menu'), r = m.getBoundingClientRect(); m.click(); document.elementFromPoint(r.left + 30, r.top + 20).click(); dispatchEvent(new Event('scroll')); });
+  await sleep(100);
+  assert.equal(await value(p, '#pw'), '');
+  assert.equal(await has(p, 'bwlite-menu'), false);
+  await p.close();
+  for (const u of [url('other'), url('reprompt'), url('site', '/change')]) {
+    const q = await visit(u);
+    await q.click('#pw');
+    await sleep(150);
+    assert.equal(await has(q, 'bwlite-menu'), false, u);
+    await q.close();
+  }
+});
+
+test('page menu hidden by the page never fills', async () => {
+  const p = await visit(url('site', '/decoy'));
+  await menuOf(p, '#user');
+  await clickInMenu(p);
+  await sleep(200);
+  assert.equal(await value(p, '#pw'), '');
+  await p.close();
+});
+
+test('honeypot fields are skipped', async () => {
+  const p = await visit(url('site', '/honeypot'));
+  await menuOf(p, '#user');
+  await clickInMenu(p);
+  await until('the fill', async () => (await value(p, '#pw')) === 'pw-ben');
+  assert.deepEqual([await value(p, '#user'), await value(p, '#trap'), await value(p, '#trap2')], ['ben', '', '']);
+  await p.close();
+});
+
+test('toolbar popup: Enter fills, the badge counts, the last used login leads', async () => {
+  const p = await visit(url('multi'));
+  const w = await b.worker();
+  await until('the badge', () => w.eval(async (u) => (await chrome.action.getBadgeText({ tabId: (await chrome.tabs.query({ url: '*://multi.example/*' }))[0].id })) === '2'));
+  let popup = await toolbarPopup(p);
+  await shows(popup, '2 logins for multi.example');
+  await button(popup, 'Fill', 1); // the second vault's
+  await until('the fill', async () => (await value(p, '#pw')) === 'pw-m2');
+  popup = await toolbarPopup(p);
+  await popup.eval(() => document.getElementById('search').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })));
+  await gone(popup);
+  assert.equal(await value(p, '#user'), 'm2', 'last used first');
+  await p.close();
+}, 'Chrome');
+
+test('toolbar popup fills an http page and its TOTP code', async () => {
+  const p = await visit(plainUrl('plain'));
+  assert.equal(await p.eval(() => !navigator.clipboard), true, 'no clipboard on http pages');
+  const popup = await toolbarPopup(p);
+  await shows(popup, 'plain-user');
+  await noteCopies(popup);
+  await button(popup, 'Fill');
+  await until('the fill', async () => (await value(p, '#pw')) === 'pw-plain');
+  await gone(popup);
+  await p.close();
+}, 'Chrome');
+
+test('toolbar popup says when there is nothing to fill', async () => {
+  const p = await visit(url('site', '/plain'));
+  const popup = await toolbarPopup(p);
+  await button(popup, 'Fill');
+  await shows(popup, 'No login form for this login on the page');
+  await popup.close();
+  await p.close();
+}, 'Chrome');
+
+test('frames: only the frame of the login\'s site is filled', async () => {
+  const p = await visit(url('site', `/frames?other=${encodeURIComponent(url('other'))}`));
+  const popup = await toolbarPopup(p);
+  await button(popup, 'Fill');
+  await gone(popup);
+  assert.equal(await p.eval(() => document.getElementById('a').contentDocument.getElementById('pw').value), 'pw-ben');
+  const other = await (await b.worker()).eval(async () => {
+    const [tab] = await chrome.tabs.query({ url: '*://site.example/frames*' });
+    return (await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: () => [location.host, document.getElementById('pw')?.value] })).map((r) => r.result).find(([h]) => h.startsWith('other'))[1];
+  });
+  assert.equal(other, '');
+  await p.close();
+}, 'Chrome');
+
+test('shortcut fills the top login, but never a re-prompt one, and survives a stopped worker', async () => {
+  await b.stopWorker();
+  const shortcut = async (host) => {
+    const p = await visit(url(host));
+    await p.click('#user'); // wakes the worker
+    await (await b.worker()).eval(async (h) => { chrome.commands.onCommand.dispatch('autofill', (await chrome.tabs.query({ url: `*://${h}.example/*` }))[0]); }, host);
+    return p;
+  };
+  let p = await shortcut('site');
+  await until('the fill', async () => (await value(p, '#pw')) === 'pw-ben');
+  await p.close();
+  p = await shortcut('reprompt');
+  await sleep(300);
+  assert.equal(await value(p, '#pw'), '');
+  for (const t of await b.pages()) if (t.url.includes('popup.html')) await (await b.attach(t)).close();
+  await p.close();
+}, 'Chrome');
+
+test('save a new login', async () => {
+  const p = await visit(url('new'));
+  await submitLogin(p, 'newbie', 'pw-new');
+  await waitAt(p, '/welcome');
+  await bar(p);
+  const w = await reviewSave(p);
+  await shows(w, 'Save the login for newbie?');
+  await w.eval((email) => { const s = document.querySelector('select'); s.value = [...s.options].find((o) => o.textContent === 'Home').value; }, ben.email);
+  await button(w, 'Save');
+  await gone(w);
+  const saved = (await decrypted(ben)).find((i) => i.username === 'newbie');
+  assert.deepEqual([saved.name, saved.password, saved.uris], ['new.example', 'pw-new', [new URL(url('new')).origin]]);
+  assert.equal(await has(p, 'bwlite-save'), false);
+  await p.close();
+  const q = await visit(url('new'));
+  await menuOf(q, '#user'); // and it is there to fill at once
+  await q.close();
+});
+
+test('the same login again is not offered; a changed password is an update', async () => {
+  const p = await visit(url('new'));
+  await submitLogin(p, 'newbie', 'pw-new');
+  await waitAt(p, '/welcome');
+  await sleep(400);
+  assert.equal(await has(p, 'bwlite-save'), false);
+  await p.close();
+  const q = await visit(url('new'));
+  await submitLogin(q, 'NEWBIE', 'pw-newer');
+  await waitAt(q, '/welcome');
+  await bar(q);
+  const w = await reviewSave(q);
+  await shows(w, 'Update the password for newbie?');
+  await button(w, 'Update');
+  await gone(w);
+  const all = (await decrypted(ben)).filter((i) => i.username === 'newbie');
+  assert.deepEqual(all.map((i) => i.password), ['pw-newer']);
+  assert.equal(all[0].raw.passwordHistory.length, 1);
+  await q.close();
+});
+
+test('a two-step login is offered with its username', async () => {
+  const p = await visit(url('step', '/step1'));
+  await submitLogin(p, 'two@step', null);
+  await waitAt(p, '/step2');
+  if (b.stopWorker) await b.stopWorker();
+  await submitLogin(p, null, 'pw-step');
+  await waitAt(p, '/welcome');
+  await bar(p);
+  const w = await reviewSave(p);
+  await shows(w, 'Save the login for two@step?');
+  await button(w, 'Not now');
+  await gone(w);
+  await p.close();
+});
+
+test('a login submitted with its password shown is still offered', async () => {
+  const p = await visit(url('show', '/show'));
+  await p.click('#user'); await p.type('shower');
+  await p.click('#pw'); await p.type('pw-sh');
+  await p.click('#show');
+  await p.click('#pw'); await p.press('Escape');
+  await p.eval(() => pw.setSelectionRange(99, 99));
+  await p.type('own');
+  await p.click('#go');
+  await waitAt(p, '/welcome');
+  await bar(p);
+  const w = await reviewSave(p);
+  await shows(w, 'Save the login for shower?');
+  assert.equal(Object.values(await storage(w, 'session')).find((v) => v?.kind === 'add').password, 'pw-shown');
+  await button(w, 'Not now');
+  await gone(w);
+  await p.close();
+});
+
+test('a single-page login is offered, and Never is remembered', async () => {
+  const p = await visit(url('spa', '/spa'));
+  await submitLogin(p, 'spa', 'pw-spa');
+  await bar(p);
+  const w = await reviewSave(p);
+  await button(w, 'Never');
+  await gone(w);
+  await p.close();
+  const q = await visit(url('spa', '/spa'));
+  await submitLogin(q, 'spa', 'pw-spa');
+  await sleep(400);
+  assert.equal(await has(q, 'bwlite-save'), false);
+  await q.close();
+});
+
+test('the save bar can be dismissed', async () => {
+  const p = await visit(url('never'));
+  await submitLogin(p, 'x', 'y');
+  await waitAt(p, '/welcome');
+  await bar(p);
+  await p.click(null, await p.eval(() => { const r = document.querySelector('bwlite-save').getBoundingClientRect(); return [r.left + 134, r.bottom - 25]; }));
+  await until('it to go', async () => !await has(p, 'bwlite-save'));
+  await p.close();
+});
+
+// --- passkeys
+
+const CREATE = async (o) => {
+  const bytes = (s) => new TextEncoder().encode(s);
+  try {
+    const c = await navigator.credentials.create({ publicKey: { challenge: bytes('challenge-1'), rp: { name: 'PK site' }, user: { id: bytes('user-1'), name: 'pat', displayName: 'Pat' },
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }], ...o, ...(o?.exclude && { excludeCredentials: o.exclude.map((id) => ({ type: 'public-key', id: Uint8Array.from(atob(id.replace(/-/g, '+').replace(/_/g, '/')), (x) => x.charCodeAt(0)) })) }) } });
+    return { real: c instanceof PublicKeyCredential && c.response instanceof AuthenticatorAttestationResponse, spki: btoa(String.fromCharCode(...new Uint8Array(c.response.getPublicKey()))), ...c.toJSON() };
+  } catch (e) { return { error: e.name }; }
+};
+const GET = async (o) => {
+  try {
+    const c = await navigator.credentials.get({ publicKey: { challenge: new TextEncoder().encode('challenge-2'), ...o } });
+    return { real: c instanceof PublicKeyCredential && c.response instanceof AuthenticatorAssertionResponse, ...c.toJSON() };
+  } catch (e) { return { error: e.name }; }
+};
+const start = (page, fn, o = {}) => page.eval(`(o) => { window.answer = null; (${fn})(o).then((r) => (window.answer = r)); }`, o);
+const answer = (page) => until('the page\'s answer', () => page.eval(() => window.answer));
+let made;
+
+test('passkey: create, sign in, and verify both like a site would', async () => {
+  const p = await visit(url('pk', '/plain'));
+  assert.equal(await p.eval(() => PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()), true);
+  let w = await nextWindow('#pk=', () => start(p, CREATE));
+  await shows(w, 'Save a passkey for pat on pk.example?');
+  await w.eval(() => { const s = document.querySelector('select'); s.value = [...s.options].find((o) => o.textContent === 'Home').value; });
+  await button(w, 'Save as new login');
+  made = await answer(p);
+  assert.ok(made.real, JSON.stringify(made));
+  await gone(w);
+  assert.equal((await decrypted(ben)).find((i) => i.passkeys)?.passkeys[0].userName, 'pat');
+  w = await nextWindow('#pk=', () => start(p, GET));
+  await shows(w, 'Passkeys for pk.example');
+  await button(w, 'Use');
+  const got = await answer(p);
+  assert.ok(got.real);
+  assert.equal(got.id, made.id);
+  const from = (s) => Buffer.from(s, 'base64url');
+  const client = JSON.parse(from(got.response.clientDataJSON));
+  assert.deepEqual([client.type, client.origin, from(client.challenge).toString()], ['webauthn.get', new URL(url('pk')).origin, 'challenge-2']);
+  assert.ok(nodeCrypto.verify('sha256', Buffer.concat([from(got.response.authenticatorData), nodeCrypto.createHash('sha256').update(from(got.response.clientDataJSON)).digest()]),
+    { key: Buffer.from(made.spki, 'base64'), format: 'der', type: 'spki' }, from(got.response.signature)), 'signature');
+  await p.close();
+});
+
+test('passkey: cancel, closing the window, an excluded one and a second request', async () => {
+  const p = await visit(url('pk', '/plain'));
+  let w = await nextWindow('#pk=', () => start(p, GET));
+  assert.equal((await p.eval(GET)).error, 'NotAllowedError', 'one request at a time');
+  await button(w, 'Cancel');
+  assert.equal((await answer(p)).error, 'NotAllowedError');
+  await gone(w);
+  w = await nextWindow('#pk=', () => start(p, GET));
+  await w.close();
+  assert.equal((await answer(p)).error, 'NotAllowedError', 'closing cancels');
+  await sleep(100); // until the background has dropped the request
+  w = await nextWindow('#pk=', () => start(p, CREATE, { exclude: [made.id] }));
+  await shows(w, 'already in BW Lite');
+  await button(w, 'Cancel');
+  await answer(p);
+  await p.close();
+});
+
+test('passkey: a login with a master password re-prompt asks for it', async () => {
+  const c = [...ben.ciphers.values()].find((x) => x.login.fido2Credentials);
+  Object.assign(c, { reprompt: 1, revisionDate: revision() });
+  const s = await popupTab();
+  await button(s, 'sync');
+  await until('the sync', async () => Object.entries(await storage(s, 'session')).some(([k, v]) => k.endsWith(':list') && JSON.parse(v).some((i) => i.passkeys && i.reprompt)));
+  await s.close();
+  const p = await visit(url('pk', '/plain'));
+  const w = await nextWindow('#pk=', () => start(p, GET));
+  await button(w, 'Use');
+  await shows(w, 'Master password for');
+  await form(w, { 'Master password': 'nope' });
+  await button(w, 'Continue');
+  await shows(w, 'Wrong master password');
+  assert.equal(await p.eval(() => window.answer), null);
+  await form(w, { 'Master password': 'master one' });
+  await button(w, 'Continue');
+  assert.equal((await answer(p)).id, made.id);
+  await p.close();
+});
+
+// --- the popup's own views
+
+test('edit: fields survive, an unusual TOTP does not block it, read-only and hidden passwords hold', async () => {
+  const p = await popupTab();
+  const edit = async (name) => {
+    await until('the list', () => has(p, '#search'));
+    await p.eval((n) => { const q = document.getElementById('search'); q.value = n; q.dispatchEvent(new Event('input')); }, name);
+    await button(p, 'edit');
+    await shows(p, 'Edit login');
+  };
+  await edit('steam');
+  await form(p, { Username: 'gamer2' });
+  await button(p, 'Save');
+  await until('the save', async () => (await decrypted(ben)).some((i) => i.username === 'gamer2' && i.totp.startsWith('steam://')));
+  await shows(p, 'gamer2');
+  await edit('gamer2');
+  await form(p, { TOTP: 'not a secret!' });
+  await button(p, 'Save');
+  await shows(p, 'Bad TOTP secret');
+  await button(p, 'Cancel');
+  await edit('editor');
+  assert.equal(await p.eval(() => [...document.querySelectorAll('textarea')][1].value), 'a note');
+  await form(p, { URLs: 'https://edit.example\n\n  https://moved.example/x ', Notes: '' });
+  await button(p, 'Save');
+  await shows(p, 'editor');
+  const e = (await decrypted(ben)).find((i) => i.username === 'editor');
+  assert.deepEqual([e.uris, e.m, e.notes, e.password], [['https://edit.example', 'https://moved.example/x'], [3, 3], '', 'pw-edit']);
+  await edit('hidden-user');
+  assert.equal(await p.eval(() => document.querySelector('input[type=password]').value), '', 'a hidden password is not shown');
+  await form(p, { Name: 'Hidden still' });
+  await button(p, 'Save');
+  await until('the save', async () => (await decrypted(ben)).some((i) => i.name === 'Hidden still' && i.password === 'pw-hidden'));
+  await edit('viewer');
+  await shows(p, 'Read-only');
+  await p.close();
+});
+
+test('edit: a login changed elsewhere is not overwritten and says what to do', async () => {
+  const p = await popupTab();
+  await p.eval(() => { const q = document.getElementById('search'); q.value = 'editor'; q.dispatchEvent(new Event('input')); });
+  await button(p, 'edit');
+  await shows(p, 'Edit login');
+  [...ben.ciphers.values()].find((c) => c.login.uris.length === 2).revisionDate = revision();
+  await form(p, { Username: 'clobber' });
+  await button(p, 'Save');
+  await shows(p, 'Login changed elsewhere; sync and try again');
+  await p.close();
+});
+
+test('add, generate, delete', async () => {
+  const p = await popupTab();
+  await button(p, 'new');
+  await form(p, { Vault: await p.eval(() => [...document.querySelector('select').options].find((o) => o.textContent === 'Home').value), Name: 'Fresh', Username: 'fresh', URLs: 'fresh.example' });
+  await button(p, 'Gen');
+  await button(p, 'Save');
+  await until('the save', async () => (await decrypted(ben)).some((i) => i.name === 'Fresh' && i.password.length === 20));
+  await until('the list', () => has(p, '#search'));
+  await p.eval(() => { const q = document.getElementById('search'); q.value = 'fresh.example'; q.dispatchEvent(new Event('input')); });
+  await button(p, 'edit');
+  await shows(p, 'Edit login');
+  await button(p, 'Delete');
+  await button(p, 'Sure?');
+  await shows(p, 'No logins matching');
+  assert.ok(!(await decrypted(ben)).some((i) => i.name === 'Fresh'));
+  await p.close();
+});
+
+test('copy: repeated clicks, and re-prompt logins hide their password and TOTP code', async () => {
+  const p = await popupTab();
+  await noteCopies(p);
+  const search = (s) => p.eval((x) => { const q = document.getElementById('search'); q.value = x; q.dispatchEvent(new Event('input')); }, s);
+  await search('viewer');
+  await p.eval(() => { const x = [...document.querySelectorAll('button')].find((e) => e.textContent === 'user'); x.click(); setTimeout(() => x.click(), 200); });
+  await sleep(1500);
+  assert.match(await text(p), /user/, 'the label comes back');
+  await search('hidden-user');
+  assert.ok(!/\bpass\b/.test(await text(p)));
+  await search('careful');
+  await sleep(50);
+  assert.ok(!/\d{6}/.test(await text(p)), `no code without the master password: ${await text(p)}`);
+  await p.eval(() => (window.copied.length = 0));
+  await button(p, 'pass');
+  await shows(p, 'Master password for Careful');
+  assert.deepEqual(await p.eval(() => window.copied), []);
+  await form(p, { 'Master password': 'master one' });
+  await button(p, 'Continue');
+  await shows(p, 'Password copied');
+  assert.deepEqual(await p.eval(() => window.copied), ['pw-careful']);
+  await search('careful');
+  await p.eval(() => document.querySelector('.totp').click());
+  await shows(p, 'Master password for Careful');
+  await form(p, { 'Master password': 'master one' });
+  await button(p, 'Continue');
+  await until('the code', () => p.eval(() => /^\d{6}$/.test(window.copied[1])));
+  await p.close();
+});
+
+test('sync: failures are shown, and a slow one never undoes an edit', async () => {
+  const p = await popupTab();
+  server.fail = (path) => path === '/api/sync' && { status: 500, body: { message: 'server is down' } };
+  await button(p, 'sync');
+  await shows(p, 'server is down');
+  server.fail = null;
+  let release;
+  const held = new Promise((r) => (release = r));
+  let holding = true;
+  server.delay = (path) => path === '/api/sync' && holding && held;
+  await button(p, 'sync');
+  await until('the sync to start', async () => server.log.at(-1) === 'GET /api/sync');
+  await p.eval(() => { const q = document.getElementById('search'); q.value = 'steam'; q.dispatchEvent(new Event('input')); });
+  await button(p, 'edit');
+  await shows(p, 'Edit login');
+  await form(p, { Username: 'gamer3' });
+  await button(p, 'Save');
+  await shows(p, 'gamer3');
+  holding = false;
+  release();
+  await sleep(500);
+  server.delay = null;
+  const lists = Object.entries(await storage(p, 'session')).filter(([k]) => k.endsWith(':list')).flatMap(([, v]) => JSON.parse(v));
+  assert.ok(lists.some((i) => i.username === 'gamer3') && !lists.some((i) => i.username === 'gamer2'), 'the edit is still there');
+  await p.close();
+});
+
+test('vaults: rename, reorder, theme', async () => {
+  const p = await popupTab();
+  await button(p, 'day');
+  assert.equal(await p.eval(() => document.documentElement.dataset.theme), 'light');
+  await button(p, 'night');
+  await button(p, 'Vaults (2)');
+  await p.eval(() => { const i = document.querySelector('.row input'); i.value = 'Casa'; i.dispatchEvent(new Event('change')); });
+  await until('the new label', async () => (await storage(p, 'local')).accounts[0].label === 'Casa');
+  await button(p, '↓');
+  await until('the new order', async () => (await storage(p, 'local')).accounts.map((a) => a.label).join() === 'Work,Casa');
+  await button(p, 'Done');
+  await p.eval(() => { const q = document.getElementById('search'); q.value = 'multi'; q.dispatchEvent(new Event('input')); });
+  await shows(p, 'Casa'); // both vaults in the list: the rows say which
+  await p.close();
+});
+
+const sync = async (p) => { const n = server.log.filter((x) => x === 'GET /api/sync').length; await button(p, 'sync'); await until('the sync', async () => server.log.filter((x) => x === 'GET /api/sync').length > n && await p.eval(() => document.getElementById('sync')?.textContent === 'sync')); };
+const search = (p, words) => p.eval((x) => { const q = document.getElementById('search'); q.value = x; q.dispatchEvent(new Event('input')); }, words);
+
+test('organization logins and equivalent domains; an organization that cannot be opened hides only its own', async () => {
+  const orgKey = crypto.getRandomValues(new Uint8Array(64));
+  const wrap = async (k) => `4.${bw.b64(await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, ben.publicKey, k))}`;
+  ben.orgs = [{ id: 'org-good', key: await wrap(orgKey) }, { id: 'org-bad', key: '4.AAAA' }, { id: 'org-invited', key: null }];
+  await addCipher(ben, { name: 'Shared', username: 'shared-user', password: 'pw-shared', uris: ['https://org.example'], organizationId: 'org-good', key: orgKey });
+  await addCipher(ben, { name: 'Unreadable', username: 'nobody', uris: ['https://org.example'], organizationId: 'org-bad', key: crypto.getRandomValues(new Uint8Array(64)) });
+  ben.domains = { equivalentDomains: [['site.example', 'other.example']], globalEquivalentDomains: [{ domains: ['site.example', 'show.example'], excluded: true }] };
+  const p = await popupTab();
+  await sync(p);
+  await search(p, 'org.example');
+  await shows(p, '1 login matching');
+  await button(p, 'edit');
+  await shows(p, 'Edit login');
+  await form(p, { Password: 'pw-shared-2' });
+  await button(p, 'Save');
+  await until('the save under the organization key', async () => { const c = [...ben.ciphers.values()].find((x) => x.organizationId === 'org-good'); return new TextDecoder().decode(await bw.decrypt(c.login.password, orgKey)) === 'pw-shared-2'; });
+  await p.close();
+  const o = await visit(url('other'));
+  await menuOf(o, '#user');
+  await o.close();
+  const x = await visit(url('show'));
+  await x.click('#user');
+  await sleep(150);
+  assert.equal(await has(x, 'bwlite-menu'), false, 'an excluded group does not count');
+  await x.close();
+});
+
+test('sync drops what the server dropped and follows a permission change', async () => {
+  const p = await popupTab();
+  const id = await addCipher(ben, { name: 'Shortlived', username: 'gone', uris: [] });
+  await sync(p);
+  await search(p, 'shortlived');
+  await shows(p, '1 login matching');
+  ben.ciphers.delete(id);
+  const viewer = [...ben.ciphers.values()].find((c) => c.edit === false);
+  viewer.viewPassword = false; // the server leaves revisionDate alone
+  await sync(p);
+  await search(p, 'shortlived');
+  await shows(p, 'No logins matching');
+  assert.ok(!Object.keys(await storage(p, 'local')).some((k) => k.includes(id)), 'nothing left on disk');
+  await search(p, 'viewer');
+  assert.ok(!/\bpass\b/.test(await text(p)), 'the password is hidden now');
+  await p.close();
+});
+
+test('an expired token is refreshed; a dead session says to log in again', async () => {
+  const p = await popupTab();
+  const expire = () => p.eval(async () => { const { accounts } = await chrome.storage.local.get('accounts'); await chrome.storage.local.set({ accounts: accounts.map((a) => ({ ...a, tokens: { ...a.tokens, expires: 0 } })) }); });
+  await expire();
+  await reload(p);
+  await sync(p);
+  assert.ok((await storage(p, 'local')).accounts.every((a) => a.tokens.expires > Date.now()));
+  await expire();
+  await reload(p);
+  server.expired = true;
+  await button(p, 'sync');
+  await shows(p, 'Session expired; log in again');
+  server.expired = false;
+  await p.close();
+});
+
+test('logging in to an added vault again repairs it, with the remembered second step', async () => {
+  const p = await popupTab();
+  await button(p, 'Vaults (2)');
+  await button(p, 'Add vault');
+  await form(p, { Server: VAULT, Email: work.email.toUpperCase(), 'Master password': 'master two' });
+  users.set(work.email.toUpperCase(), work);
+  await button(p, 'Log in');
+  await until('the list', () => has(p, '#search'));
+  users.delete(work.email.toUpperCase());
+  assert.equal((await storage(p, 'local')).accounts.length, 2, 'not added twice');
+  await p.close();
+});
+
+test('a new device code is asked for', async () => {
+  const user = await addUser('new@site.example', 'master three', { kdf: 0, kdfIterations: 5000 }, { device: '777777' });
+  const p = await popupTab();
+  await button(p, 'Vaults (2)');
+  await button(p, 'Add vault');
+  await form(p, { Server: VAULT, Email: user.email, 'Master password': 'master three', Label: 'Third' });
+  await button(p, 'Log in');
+  await shows(p, 'Code emailed to you');
+  await form(p, { 'Code emailed': '777777' });
+  await button(p, 'Log in');
+  await until('the list', () => has(p, '#search'));
+  await button(p, 'Vaults (3)');
+  await button(p, 'Remove', 2);
+  await button(p, 'Sure?');
+  await until('two vaults', async () => (await storage(p, 'local')).accounts.length === 2);
+  await p.close();
+});
+
+test('damaged caches are rebuilt', async () => {
+  let p = await popupTab();
+  await p.eval(async () => {
+    const [s, l] = [await chrome.storage.session.get(null), await chrome.storage.local.get(null)];
+    await chrome.storage.session.set(Object.fromEntries(Object.keys(s).filter((k) => k.endsWith(':list')).map((k) => [k, '{broken'])));
+    await chrome.storage.local.set(Object.fromEntries(Object.keys(l).filter((k) => k.endsWith(':index4')).map((k) => [k, '2.broken|x|y'])));
+  });
+  await p.close();
+  const q = await visit(url('site')); // the background meets them first
+  await q.click('#user');
+  await sleep(200);
+  await q.close();
+  p = await popupTab();
+  if (/Locked:/.test(await text(p))) for (const [pw, more] of [['master one', true], ['master two']]) {
+    await form(p, { 'Master password': pw });
+    await button(p, 'Unlock');
+    if (more) await shows(p, '1 locked'), await button(p, '1 locked');
+  }
+  await shows(p, 'logins, first 50 shown');
+  await p.close();
+});
+
+test('Ctrl+S syncs; Show and note buttons work', async () => {
+  const p = await popupTab();
+  await sync(p);
+  const n = server.log.length;
+  await p.eval(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true, cancelable: true })));
+  await until('the sync', async () => server.log.length > n);
+  await sleep(100);
+  ben.ciphers.get([...ben.ciphers.values()].find((c) => c.login.totp && c.revisionDate).id).notes = await bw.encrypt('remember this', ben.key);
+  for (const c of ben.ciphers.values()) if (c.notes) c.revisionDate = revision();
+  await sync(p);
+  await search(p, 'site.example');
+  await button(p, 'note');
+  await shows(p, 'Edit login');
+  assert.equal(await p.eval(() => [...document.querySelectorAll('textarea')][1].value), 'remember this');
+  await button(p, 'Show');
+  assert.equal(await p.eval(() => [...document.querySelectorAll('input')][2].type), 'text');
+  await p.close();
+});
+
+test('toolbar popup: a re-prompt login asks before filling; the whole vault is one click away', async () => {
+  const p = await visit(url('reprompt'));
+  let popup = await toolbarPopup(p);
+  await popup.eval(() => document.getElementById('search').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })));
+  await shows(popup, 'Master password for Careful');
+  assert.equal(await value(p, '#pw'), '');
+  await form(popup, { 'Master password': 'master one' });
+  await noteCopies(popup);
+  await button(popup, 'Continue');
+  await until('the fill', async () => (await value(p, '#pw')) === 'pw-careful');
+  popup = await toolbarPopup(p);
+  await search(popup, 'editor');
+  await shows(popup, 'No logins for reprompt.example matching');
+  await button(popup, 'search whole vault');
+  await shows(popup, '1 login matching');
+  await popup.close();
+  await p.close();
+}, 'Chrome');
+
+test('passkey: into an existing login, from a subdomain, and never for a foreign or public-suffix rpId', async () => {
+  await addCipher(ben, { name: 'PK holder', username: 'holder', password: 'pw-holder', uris: ['https://app.site.example'] });
+  const s = await popupTab();
+  await sync(s);
+  await s.close();
+  const p = await visit(url('app.site', '/plain'));
+  const w = await nextWindow('#pk=', () => start(p, CREATE, { rp: { id: 'site.example', name: 'Site' } }));
+  await shows(w, 'holder');
+  const row = await w.eval(() => [...document.querySelectorAll('.row')].findIndex((x) => x.textContent.includes('holder')));
+  await button(w, 'Save here', row);
+  const got = await answer(p);
+  assert.ok(got.real, JSON.stringify(got));
+  const holder = (await decrypted(ben)).find((i) => i.username === 'holder');
+  assert.deepEqual([holder.passkeys[0].rpId, holder.password], ['site.example', 'pw-holder']);
+  const before = (await b.pages()).length;
+  for (const id of ['other.example', 'example', 'evil-site.example']) await start(p, GET, { rpId: id }).catch(() => {});
+  await sleep(300);
+  assert.equal((await b.pages()).length, before, 'no window: the browser answers these');
+  await p.close();
+});
+
+test('passkey: "Use device or security key" hands over to the browser', async () => {
+  const p = await visit(url('pk', '/plain'));
+  await p.cdp('WebAuthn.enable');
+  await p.cdp('WebAuthn.addVirtualAuthenticator', { options: { protocol: 'ctap2', transport: 'usb', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } });
+  const w = await nextWindow('#pk=', () => start(p, CREATE));
+  await button(w, 'Use device or security key');
+  const got = await answer(p);
+  assert.ok(got.id && got.id !== made.id, JSON.stringify(got));
+  assert.equal(got.response.transports[0], 'usb', 'made by the browser\'s authenticator');
+  await gone(w);
+  await start(p, CREATE, { authenticatorSelection: { authenticatorAttachment: 'cross-platform' } }); // straight to the browser
+  assert.equal((await answer(p)).response.transports[0], 'usb');
+  await p.close();
+}, 'Chrome');
+
+test('lock closes everything; one password opens the vaults it fits', async () => {
+  const p = await popupTab(), q = await popupTab();
+  await button(p, 'lock');
+  await shows(p, 'Locked:');
+  await shows(q, 'Locked:');
+  assert.deepEqual(Object.keys(await storage(p, 'session')).filter((k) => /key|list/.test(k)), []);
+  const s = await visit(url('site'));
+  await s.click('#user');
+  await sleep(200);
+  assert.equal(await has(s, 'bwlite-menu'), false);
+  await submitLogin(s, 'ben', 'changed');
+  await waitAt(s, '/welcome');
+  await sleep(300);
+  assert.equal(await has(s, 'bwlite-save'), false, 'nothing is offered while locked');
+  await s.close();
+  await q.close();
+  await form(p, { 'Master password': 'nope' });
+  await button(p, 'Unlock');
+  await shows(p, 'Wrong master password');
+  await form(p, { 'Master password': 'master one' });
+  await button(p, 'Unlock');
+  await shows(p, '1 locked');
+  await button(p, '1 locked');
+  await form(p, { 'Master password': 'master two' });
+  await button(p, 'Unlock');
+  await until('both open', async () => !/\d locked/.test(await text(p)) && /logins/.test(await text(p)));
+  await p.close();
+});
+
+test('Never lock survives a browser restart; without it the vaults are locked', async () => {
+  let p = await popupTab();
+  await p.eval(() => document.querySelector('footer input').click());
+  await until('the kept keys', async () => (await storage(p, 'local')).accounts.every((a) => a.persistKey));
+  await sleep(500);
+  await b.quit();
+  b = await chrome(process.env.CHROME, profile);
+  const s = await visit(url('site'));
+  await menuOf(s, '#user'); // straight from disk, before any popup
+  await s.close();
+  p = await popupTab();
+  await shows(p, 'logins');
+  await p.eval(() => document.querySelector('footer input').click());
+  await until('the keys to go', async () => (await storage(p, 'local')).accounts.every((a) => !a.persistKey));
+  await sleep(500);
+  await b.quit();
+  b = await chrome(process.env.CHROME, profile);
+  p = await popupTab();
+  await shows(p, 'Locked:');
+  await form(p, { 'Master password': 'master one' });
+  await button(p, 'Unlock');
+  await shows(p, '1 locked');
+  await p.close();
+}, 'Chrome');
+
+test('removing a vault keeps you on the vault list and leaves nothing behind', async () => {
+  const p = await popupTab();
+  await p.eval(() => [...document.querySelectorAll('footer .link')].at(-1).click());
+  const { accounts } = await storage(p, 'local');
+  const casa = accounts.findIndex((a) => a.label === 'Casa');
+  await button(p, 'Remove', casa);
+  await button(p, 'Sure?');
+  await until('one vault', async () => (await storage(p, 'local')).accounts.length === 1);
+  await sleep(200);
+  await shows(p, 'Order is the autofill priority');
+  const left = [...Object.keys(await storage(p, 'local')), ...Object.keys(await storage(p, 'session'))].filter((k) => k.startsWith(`${accounts[casa].id}:`));
+  assert.deepEqual(left, []);
+  await button(p, 'Remove');
+  await button(p, 'Sure?');
+  await shows(p, 'Log in');
+  await p.close();
+});
+
+test('a vault from version 0.2 is carried over', async () => {
+  const p = await popupTab();
+  await p.eval(async (a) => { await chrome.storage.local.clear(); await chrome.storage.local.set(a); }, { server: VAULT, email: ben.email, kdf: ben.kdf, protectedKey: ben.protectedKey, deviceId: 'old-device',
+    tokens: { access: jwt(ben.email), refresh: jwt(ben.email), expires: Date.now() + 3600e3 }, index: 'old' });
+  await reload(p);
+  await shows(p, `Locked: ${ben.email}`);
+  await form(p, { 'Master password': 'master one' });
+  await button(p, 'Unlock');
+  await shows(p, 'Careful');
+  const l = await storage(p, 'local');
+  assert.deepEqual([l.deviceId, l.server, l.index, l.accounts.length], ['old-device', undefined, undefined, 1]);
+  await p.close();
+});
+
+// --- run -----------------------------------------------------------------------
+
+let failed = 0;
+const began = Date.now(), [launch, bin] = process.env.CHROME ? [chrome, process.env.CHROME] : [firefox, process.env.FIREFOX];
+const profile = await mkdtemp(join(dir, 'profile-'));
+b = await launch(bin, profile);
+for (const { name, fn, only } of tests) {
+  const setup = /^log in|^add a second/.test(name); // everything after needs the vaults
+  if ((only && only !== b.name) || (process.env.ONLY && !name.includes(process.env.ONLY) && !setup)) continue;
+  const t0 = Date.now();
+  try {
+    await fn();
+    console.log(`ok   ${b.name}: ${name} (${Date.now() - t0} ms)`);
+  } catch (e) {
+    failed++;
+    console.log(`FAIL ${b.name}: ${name}\n     ${e.stack.split('\n').filter((l) => !l.includes('node:')).slice(0, 6).join('\n     ')}`);
+    if (setup) break;
+    Object.assign(server, { fail: null, delay: null, expired: false });
+    for (const t of await b.pages()) if (t.url.includes('.example') || t.url.includes('popup.html')) await (await b.attach(t)).close();
+  }
+}
+await b.quit();
+console.log(`${b.name}: ${failed ? `${failed} failed` : 'all passed'} in ${((Date.now() - began) / 1000).toFixed(1)} s`);
+if (coverage) await writeFile(process.env.COVERAGE, JSON.stringify(coverage));
+await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+process.exit(failed ? 1 : 0);

@@ -156,9 +156,8 @@ async function submitted(tabId, url, credentials) {
   const prev = old && now - old.at <= 60e3 && old.origin === origin ? old : null;
   if (!password) return session.set({ [key]: { at: now, username, url, origin } }); // username step of a two-step login
   username ||= prev?.username || '';
-  const version = stateVersion;
   const v = await vault();
-  if (version !== stateVersion || !v.open || v.neverSave.includes(new URL(url).hostname)) return session.remove(key);
+  if (!v.open || v.neverSave.includes(new URL(url).hostname)) return session.remove(key);
   const logins = forSite(v, url);
   const lower = username.toLowerCase();
   const same = username ? logins.filter((i) => i.username.toLowerCase() === lower) : logins.length === 1 ? logins : [];
@@ -168,14 +167,24 @@ async function submitted(tabId, url, credentials) {
   const offer = same.length ? { kind: 'update', a: same[0].a, id: same[0].id, username: same[0].username } : { kind: 'add', username };
   // domain: sign-in often lands on another subdomain (login.example.com -> app.example.com)
   await session.set({ [key]: { at: now, username, url, origin, offer: { ...offer, password, origin, domain: bw.baseDomain(page.hostname) } } });
+  // a single-page app may have moved on before this was stored; onUpdated then found nothing to offer
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (tab?.status === 'complete' && tab.url && tab.url !== url) await offerSave(tabId, tab);
 }
 chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   if (info.url || info.status === 'complete') badge(tabId, tab.url);
   // loaded, or a single-page app moved to another URL
   if (!(info.status === 'complete' || (info.url && tab.status === 'complete'))) return;
-  const { [`pending:${tabId}`]: p } = await session.get(`pending:${tabId}`);
+  await offerSave(tabId, tab);
+});
+async function offerSave(tabId, tab) {
+  const name = `pending:${tabId}`;
+  const p = await withStateLock(async () => {
+    const { [name]: pending } = await session.get(name);
+    if (pending?.offer) await session.remove(name); // offered once, or dropped
+    return pending;
+  });
   if (!p?.offer) return;
-  await session.remove(`pending:${tabId}`); // offered once, or dropped
   if (Date.now() - p.at > 60e3) return;
   let current;
   try { current = new URL(tab.url); } catch { return; }
@@ -185,7 +194,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   await session.set({ [`save:${key}`]: { ...p.offer, tabId, expires: Date.now() + 60e3 } });
   if (version !== stateVersion) return session.remove(`save:${key}`);
   chrome.tabs.sendMessage(tabId, { bwliteBar: key }, { frameId: 0 }).catch(() => session.remove(`save:${key}`));
-});
+}
 chrome.tabs.onRemoved.addListener((tabId) => session.remove(`pending:${tabId}`));
 
 // The page bar only asks for review. The offer itself stays in session storage
@@ -213,7 +222,7 @@ async function openSave(key, sender) {
     const opened = { ...offer, opened: true };
     await session.set({ [keyName]: opened });
     try {
-      await chrome.windows.create({ url: `popup.html#save=${key}`, type: 'popup', width: 410, height: 240 });
+      await openWindow('save', key, 240);
       return { opened: true };
     } catch {
       await session.set({ [keyName]: offer });
@@ -221,6 +230,17 @@ async function openSave(key, sender) {
     }
   });
 }
+
+// A BW Lite window for the hand-off `${kind}:${key}`. Closing it with its X must drop the hand-off (a password, or a request
+// that keeps its tab busy), and Firefox doesn't finish what a closing page starts.
+async function openWindow(kind, key, height) {
+  const w = await chrome.windows.create({ url: `popup.html#${kind}=${key}`, type: 'popup', width: 410, height });
+  if (w) await session.set({ [`window:${w.id}`]: `${kind}:${key}` });
+}
+chrome.windows.onRemoved.addListener(async (id) => {
+  const name = `window:${id}`, { [name]: handoff } = await session.get(name);
+  if (handoff) await session.remove([name, handoff]);
+});
 
 // --- messages from inpage.js / bridge.js -----------------------------------------------
 
@@ -310,9 +330,8 @@ async function passkey({ bwliteReq, kind, options: o }, { origin, tab, documentI
   if (page.origin !== origin || !https(origin)
     || (bw.isPublicSuffix(rpId) && !(host === 'localhost' && rpId === 'localhost'))) return fallback;
   if (!(host === rpId || host.endsWith(`.${rpId}`)) && !(await relatedOrigins(rpId, origin))) return fallback;
-  const version = stateVersion;
   if (!(await mayAnswer(kind, rpId))) return fallback;
-  if (version !== stateVersion) return fallback;
+  const version = stateVersion;
   const key = crypto.randomUUID();
   // One window per tab; the lock makes check-and-set atomic against a page firing many requests at once. The window
   // closes itself at `expires` (page.js uses the same clamp plus slack), so a stale record frees the tab.
@@ -324,7 +343,7 @@ async function passkey({ bwliteReq, kind, options: o }, { origin, tab, documentI
   if (busy) return { bwliteRes: bwliteReq, error: { name: 'NotAllowedError', message: 'A passkey request is already pending' } };
   if (version !== stateVersion) return session.remove(`pk:${key}`).then(() => fallback);
   try {
-    await chrome.windows.create({ url: `popup.html#pk=${key}`, type: 'popup', width: 410, height: 320 });
+    await openWindow('pk', key, 320);
   } catch (e) {
     await session.remove(`pk:${key}`);
     throw e;

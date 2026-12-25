@@ -12,10 +12,13 @@ if (!globalThis.bwliteFill) {
   // loose: with no password field, fall back to the only text field (the username step of a two-step login).
   // user is an input or undefined, never false: `false?.value` is undefined, so capture()'s .trim() would throw.
   // ponytail: fields inside shadow DOM aren't seen.
+  const shown = new WeakSet(); // password fields, so one switched to text by a "show password" button still counts
   const loginFields = (loose) => {
     const root = document.activeElement?.closest('form') || document;
-    const all = [...root.querySelectorAll('input')].filter(visible), pw = all.find((i) => i.type === 'password');
-    const texts = (pw ? all.slice(0, all.indexOf(pw)) : all).filter((i) => ['text', 'email', 'tel'].includes(i.type));
+    const all = [...root.querySelectorAll('input')].filter(visible);
+    for (const i of all) if (i.type === 'password') shown.add(i);
+    const pw = all.find((i) => shown.has(i));
+    const texts = (pw ? all.slice(0, all.indexOf(pw)) : all).filter((i) => ['text', 'email', 'tel'].includes(i.type) && !shown.has(i));
     const user = pw ? texts.at(-1) : texts.find((i) => i.type === 'email' || /user|email|login/i.test(i.autocomplete + i.name + i.id)) || (loose && texts.length === 1 ? texts[0] : undefined);
     return { all, user, pw };
   };
@@ -35,14 +38,14 @@ if (!globalThis.bwliteFill) {
     };
     if (user && username) set(user, username);
     if (pw && password) set(pw, password);
-    if (code) navigator.clipboard.writeText(code).catch(() => {});
+    if (code) navigator.clipboard?.writeText(code).catch(() => {});
     return filled;
   };
 
   // --- menu under a login field: logins for this frame's site, from background.js. A closed shadow root keeps the
   // usernames out of the page's reach; only a real click fills.
-  let menu, menuFor;
-  const closeMenu = () => (menu?.remove(), (menu = menuFor = null));
+  let menu, menuFor, asked = 0;
+  const closeMenu = () => (asked++, menu?.remove(), (menu = menuFor = null)); // also drops an answer still on its way
   const el = (tag, text) => Object.assign(document.createElement(tag), { textContent: text });
   function showMenu(field, logins) {
     const r = field.getBoundingClientRect();
@@ -80,8 +83,9 @@ if (!globalThis.bwliteFill) {
     closeMenu();
     const { user, pw } = loginFields(false);
     if ((f !== user && f !== pw) || f.autocomplete === 'new-password') return;
+    const ask = asked;
     const logins = await chrome.runtime.sendMessage({ bwliteMenu: true }).catch(() => null);
-    if (logins?.length && document.activeElement === f && !menu) showMenu(f, logins);
+    if (logins?.length && document.activeElement === f && asked === ask) showMenu(f, logins);
   }
   // click too: a field the page focused before this script ran (autofocus) gets no focusin when clicked
   document.addEventListener('focusin', (e) => maybeShow(e.target), true);
@@ -95,7 +99,7 @@ if (!globalThis.bwliteFill) {
   // --- logins being submitted: background.js offers to save them after the page navigates
   function capture() {
     const { all, user } = loginFields(true);
-    const pws = all.filter((i) => i.type === 'password' && i.value);
+    const pws = all.filter((i) => shown.has(i) && i.value);
     const username = user?.value.trim() || '';
     // no password yet: the username step of a two-step login, remembered for the password step
     if (pws.length || username) chrome.runtime.sendMessage({ bwliteSubmit: { username, password: pws.at(-1)?.value || '' } }).catch(() => {});
