@@ -55,10 +55,10 @@ if (!globalThis.bwliteFill) {
     const pw = fields[0], beside = (i) => !pw || i.form === pw.form; // not from another form on the page
     fields = fields.filter(beside);
     const texts = (pw ? all.slice(0, all.indexOf(pw)) : all).filter((i) => beside(i) && ['text', 'email', 'tel', reading && 'hidden'].includes(i.type) && !fields.includes(i)
-      && !(isCode(i) && (/one-time-code/i.test(kind(i)) || ![i.name, i.id].some((n) => /user[-_]?name|user([-_]?(id|e?mail))?\]?$/i.test(n)))));
+      && !(isCode(i) && (/one-time-code/i.test(kind(i)) || ![i.name, i.id].some((n) => /user[-_]?name|user([-_[]?(id|e?mail))?\]?$/i.test(n)))));
     const named = texts.find(isName);
     // the last one before the password, but a display name is not the username where another field clearly is
-    const account = (i) => texts.at(-1).type !== 'tel' && /^account$|\[account\]$/i.test(i.name || i.id); // the company's before a phone number
+    const account = (i) => !(texts.at(-1).type === 'tel' && /tel|phone|mobile|cell|handy/i.test(texts.at(-1).name + texts.at(-1).id)) && /^account$|\[account\]$/i.test(i.name || i.id); // the company's before a phone number
     const marked = (i) => /\busername\b/i.test(kind(i)), clear = (i) => account(i) || i.type === 'email' || /mail|username|userid/i.test(kind(i) + i.name + i.id) || /user[-_](name|id)$|^(user|login)$|\[(user|login)\]$/i.test(i.name || i.id);
 
     const last = (test) => texts.findLast((i) => test(i) && !isCode(i)); // a code only where there is nothing else
@@ -75,7 +75,7 @@ if (!globalThis.bwliteFill) {
   // - Nothing where the password can't fit: too long, or letters where only digits go. That is a field for a code.
   // - The username never beside a password that isn't its own.
   const refuses = (user, pw, fields) => fields.some((i) => !certain(i) || unclear(i))
-    || (pw && !/current-password/i.test(kind(pw)) && /new[-_]?pass/i.test(pw.name || pw.id)) || (fields.length === 2 && /confirm|repeat|again|retype|verify/i.test(`${fields[1].name} ${fields[1].id}`)) || (/new-password/i.test(pw && kind(pw))
+    || (pw && !/current-password/i.test(kind(pw)) && [pw.name, pw.id].some((n) => /new[-_]?pass[^[]*$/i.test(n))) || (fields.length === 2 && /confirm|repeat|again|retype|verify/i.test(`${fields[1].name} ${fields[1].id}`)) || (/new-password/i.test(pw && kind(pw))
     && (fields.length > 1 || (user && nameless(user))));
   const fits = (i, v) => (i.maxLength < 0 || v.length <= i.maxLength) && !(i.inputMode === 'numeric' && /\D/.test(v));
   const ours = new WeakMap(); // field -> what was filled there
@@ -166,16 +166,19 @@ if (!globalThis.bwliteFill) {
     [last, lastAt] = [text, Date.now()];
     if (!again) chrome.runtime.sendMessage({ bwliteSubmit: { ...m, href: location.href } }).catch(() => {});
   };
+  let tentative = false; // the last one was a click on Show or the like, not a submission
   function capture(button) {
     const { fields, user, guess } = loginFields(true, true), pws = fields.filter((i) => i.value);
     for (const i of pws) typed.add(i.value);
+    tentative = button?.type === 'button';
     // a button on a form that isn't filled in, or whose repeated password differs (Cancel, Show): takes back what an earlier click sent
     const unfinished = pws.length < fields.length || (pws.length > 2 && pws.at(-1).value !== pws.at(-2).value);
+    const doubt = pws.some(unclear);
+    for (const i of fields) if (!unclear(i)) note(i); // also an empty one, about to be shown, and one from the vault: the page may reuse its field
     if (unfinished) return send({ username: pws.length ? '' : user?.value.trim() || '', password: '', guess, unfinished });
     // a password filled from the vault is saved already, whoever's it is
     // (and a nameless field before a new one may be the old one, shown)
-    const unsure = pws.some(unclear) || (!!user && nameless(user) && (pws.length > 1 || /new-password/i.test(pws[0] && kind(pws[0])))) || fromVault.has(pws.at(-1)?.value);
-    for (const i of fields) if (!unclear(i)) note(i); // one from the vault too: the page may reuse its field
+    const unsure = doubt || (!!user && nameless(user) && (pws.length > 1 || /new-password/i.test(pws[0] && kind(pws[0])))) || fromVault.has(pws.at(-1)?.value);
     if (pws.length) sent = pws.at(-1).value;
     // Cancel or Show on a filled-in password change that has a submit button of its own
     if (pws.length > 1 && button?.type === 'button' && [...button.form?.elements || []].some((i) => i.type === 'submit')) return send({ username: '', password: '', unfinished: true });
@@ -194,7 +197,7 @@ if (!globalThis.bwliteFill) {
   // handlers, which may only open a help box.
   addEventListener('click', (e) => {
     const a = e.isTrusted && !e.defaultPrevented && e.target.closest?.('a[href]');
-    if (!a || (a.target && a.target !== '_self') || e.ctrlKey || e.metaKey || e.shiftKey || a.closest('button, [role=button]')
+    if (!a || !tentative || a.hasAttribute('download') || (a.target && a.target !== '_self') || e.ctrlKey || e.metaKey || e.shiftKey || a.closest('button, [role=button]')
       || !/^https?:$/.test(a.protocol) || a.href.split('#')[0] === location.href.split('#')[0]) return;
     if (loginFields(true, true).fields.some((i) => i.value)) send({ username: '', password: '', unfinished: true });
   });

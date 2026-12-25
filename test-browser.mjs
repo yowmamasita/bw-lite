@@ -107,6 +107,7 @@ const FILL = [
   ['company last', `<input id=f1 name=account><input id=company name=login_company><input id=pw type=password name=password>`, [], '#pw', { f1: 'U', company: '', pw: 'P' }],
   ['company_login first', `<input id=company name=company_login><input id=f1 name=kunde><input id=pw type=password name=password>`, [], '#pw', { company: '', f1: 'U', pw: 'P' }],
   ['company account, then phone number', `<input id=company name=account value=acme><input id=f1 type=tel name=phone><input id=pw type=password name=password>`, [], '#pw', { company: 'acme', f1: 'U', pw: 'P' }],
+  ['account and a code', `<input id=f1 name=account><input id=code type=tel name=token maxlength=6><input id=pw type=password name=password>`, [], '#pw', { f1: 'U', code: '', pw: 'P' }],
   ['dialing prefix', `<input id=pre type=tel name=countryCode value=+49><input id=f1 name=mobile inputmode=numeric><input id=pw type=password name=password>`, [], '#pw', { pre: '+49', f1: 'U', pw: 'P' }],
   ['email and phone number', `<input id=f1 type=email name=email><input id=phone type=tel name=phone><input id=pw type=password name=password>`, [], '#pw', { f1: 'U', phone: '', pw: 'P' }],
   ['email and tenant', `<input id=f1 type=email name=email><input id=tenant name=tenant_account><input id=pw type=password name=password>`, [], '#pw', { f1: 'U', tenant: '', pw: 'P' }],
@@ -128,6 +129,8 @@ const FILL = [
   ['the shown field asks for a recovery code now', `<input id=f1 name=username><input id=f name=credential type=password><button type=button id=go onclick="f.value='';f.type='text'">Next</button>`, [['#f1', 'me'], ['#f', 'x'], '#go'], '#f', { f1: 'me', f: '' }],
   // new passwords
   ['registration, not marked', `<input id=f1 type=email name=email><input id=pw type=password name=password><input id=again type=password name=password_confirm>`, [], '#f1', { f1: '', pw: '', again: '' }],
+  ['reset, only the id says so', `<input id=new_password type=password name=password autocomplete=new-password>`, [], '#new_password', { new_password: '' }],
+  ['change, namespaced', `<input id=old type=password name=new_password[current_password]><input id=pw type=password name=new_password[new_password]>`, [], '#old', { old: 'P', pw: '' }],
   ['reset, not marked', `<input id=pw type=password name=new_password1><input id=f2 type=password name=new_password2>`, [], '#pw', { pw: '', f2: '' }],
   ['change, one id for all', `<input id=new-password-current type=password name=current_password autocomplete=current-password><input id=pw type=password name=new_password autocomplete=new-password>`, [], '#new-password-current', { 'new-password-current': 'P', pw: '' }],
   ['change', `<input id=old type=password name=old><input id=pw type=password name=new autocomplete=new-password><input id=again type=password name=again autocomplete=new-password>`, [], '#old', { old: 'P', pw: '', again: '' }],
@@ -183,6 +186,9 @@ const PAGES = {
   '/labelpw': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.value='';pw.type='text';this.id='verify'">Next</button>`,
   '/step2dialog': `<form method=post action=/welcome><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><a id=help href=/plain onclick="event.preventDefault()">Need help?</a><button id=go>Sign in</button></form>`,
   '/mfaemail': `<form method=post action=/welcome><input id=mail type=email name="mfa[user_email]"><input id=pw type=password name="mfa[password]"><button id=go>Sign in</button></form>`,
+  '/verifyemail': `<form method=post action=/welcome><input id=verification-email type=email name="user[email]"><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
+  '/maskedretry': `<form id=f><input id=user name=username><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><button id=go>Sign in</button></form><script>f.onsubmit=(e)=>{e.preventDefault();if(window.n)history.pushState(0,'','/home');else{window.n=1;pw.value=''}}</script>`,
+  '/workspaces': `<form id=f><input id=user name=username><input id=pw type=password name=password><button id=go>Sign in</button></form><a id=space href=/plain hidden>Acme</a><script>f.onsubmit=(e)=>{e.preventDefault();space.hidden=false}</script>`,
   '/shownrename': `<input id=user name=username><input id=secret name=password type=password><button id=show onclick="secret.type='text'">Show</button><button id=go onclick="secret.name='code';secret.value='';this.id='verify'">Next</button>`,
   '/saveout': `<form method=post action=/welcome><input id=old type=password name=current_password><input id=pw type=password name=new_password minlength=8 required><button id=go>Save</button><button type=button id=out onclick="this.form.submit()">Save and sign out</button></form>`,
   '/step2help': `<form method=post action=/welcome><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><a id=help href=/plain target=_blank>Need help?</a><button id=go>Sign in</button></form>`,
@@ -1293,14 +1299,14 @@ for (const page of ['/step2help', '/step2dialog']) test(`help does not lose the 
   await p.close();
 });
 
-test('an email on the password step replaces the one before it, whatever the form is called', async () => {
+for (const [page, mail] of [['/mfaemail', '#mail'], ['/verifyemail', '#verification-email']]) test(`an email on the password step replaces the one before it: ${page}`, async () => {
   const p = await visit(url('step', '/step1'));
   await p.click('#user'); await p.type('alice@step.example');
   await p.click('#go');
   await waitAt(p, '/step2');
-  await p.eval(() => { location.href = '/mfaemail'; });
-  await waitAt(p, '/mfaemail');
-  await p.click('#mail'); await p.type('bob@step.example');
+  await p.eval((to) => { location.href = to; }, page);
+  await waitAt(p, page);
+  await p.click(mail); await p.type('bob@step.example');
   await p.click('#pw'); await p.type('pw-bob');
   await p.press('Escape');
   await p.click('#go');
@@ -1308,6 +1314,41 @@ test('an email on the password step replaces the one before it, whatever the for
   await bar(p);
   const w = await reviewSave(p);
   await shows(w, 'Save the login for bob@step.example?');
+  await button(w, 'Not now');
+  await gone(w);
+  await p.close();
+});
+
+test('a password corrected with Show after the page emptied the field is offered', async () => {
+  const p = await visit(url('step', '/maskedretry'));
+  await p.click('#user'); await p.type('second-try');
+  await p.click('#pw'); await p.type('pw-bad');
+  await p.press('Escape');
+  await p.click('#go');
+  await until('the empty field', async () => (await value(p, '#pw')) === '');
+  await p.click('#show');
+  await p.click('#pw'); await p.type('pw-good');
+  await p.press('Escape');
+  await p.click('#go');
+  await bar(p);
+  const w = await reviewSave(p);
+  assert.equal(Object.values(await storage(w, 'session')).find((v) => v?.kind === 'add').password, 'pw-good');
+  await button(w, 'Not now');
+  await gone(w);
+  await p.close();
+});
+
+test('a workspace picked by a link after signing in keeps the offer', async () => {
+  const p = await visit(url('step', '/workspaces'));
+  await p.click('#user'); await p.type('worker');
+  await p.click('#pw'); await p.type('pw-worker');
+  await p.press('Escape');
+  await p.click('#go');
+  await p.click('#space');
+  await waitAt(p, '/plain');
+  await bar(p);
+  const w = await reviewSave(p);
+  await shows(w, 'Save the login for worker?');
   await button(w, 'Not now');
   await gone(w);
   await p.close();
