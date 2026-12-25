@@ -241,6 +241,11 @@ async function setKey(a, key) {
     keys[a.id] = key;
     await local.set({ accounts: next });
     adoptAccounts(next);
+    const had = (await session.get(`${a.id}:key`))[`${a.id}:key`];
+    if (had && had !== k) { // logged in again after a change of keys elsewhere: the old list must not pass for the new key's
+      delete lists[a.id];
+      await session.remove(`${a.id}:list`);
+    }
     await session.set({ [`${current.id}:key`]: k });
   });
 }
@@ -799,9 +804,10 @@ function vaultView() {
     onchange: async () => {
       await withStateLock(async () => {
         const latest = normalizedAccounts((await local.get('accounts')).accounts);
+        const held = await session.get(latest.map((a) => `${a.id}:key`));
         const next = latest.map((a) => {
-          const copy = { ...a }, key = keys[a.id];
-          if (neverLock.checked && key) copy.persistKey = bw.b64(key);
+          const copy = { ...a }, key = keys[a.id] && held[`${a.id}:key`];
+          if (neverLock.checked && key) copy.persistKey = key;
           else delete copy.persistKey;
           return copy;
         });
@@ -900,6 +906,10 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (mode === 'save' && has(`save:${modeKey}`) && changes[`save:${modeKey}`].newValue === undefined) return closeSave();
   if (mode === 'pk' && has(`pk:${modeKey}`) && changes[`pk:${modeKey}`].newValue === undefined) return answer(CANCEL);
   let other = false; // another window changed a list
+  for (const [k, v] of Object.entries(changes)) { // or logged in again with a new key
+    const id = k.endsWith(':key') && k.slice(0, -4), key = id && keys[id] && keyBytes(v.newValue);
+    if (key) keys[id] = key;
+  }
   for (const [k, v] of Object.entries(changes)) {
     const id = k.endsWith(':list') && k.slice(0, -5);
     if (!id || !keys[id] || !v.newValue || v.newValue === JSON.stringify(lists[id])) continue;

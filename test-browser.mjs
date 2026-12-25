@@ -2596,8 +2596,26 @@ test('an account on V2 encryption: log in, fill the list, save, edit, reopen, an
   await addCipher(next, { name, username, password, uris: ['https://up.example'], match: 3 });
   await button(p, 'sync');
   await shows(p, 'Log in again with Add vault');
-  await login();
-  const stored = async () => (await storage(p, 'local')).accounts.at(-1);
+  // the first sync after that fails: the old list is gone, not kept beside the new key
+  const q = await popupTab(), stored = async () => (await storage(p, 'local')).accounts.at(-1), { id } = await stored();
+  server.fail = (path) => path === '/api/sync' && { status: 500, body: { message: 'server is down' } };
+  await button(p, 'Vaults (3)');
+  await button(p, 'Add vault');
+  await form(p, { Server: VAULT, Email: user.email, 'Master password': 'master five' });
+  await button(p, 'Log in');
+  await shows(p, 'server is down');
+  const session = await storage(p, 'session');
+  assert.deepEqual([session[`${id}:key`], session[`${id}:list`]], [bw.b64(next.key), undefined]);
+  server.fail = null;
+  // a window opened before that keeps the new key, not its old one
+  await q.eval(() => document.querySelector('input[type=checkbox]').click());
+  await until('the kept key', async () => (await stored()).persistKey);
+  assert.equal((await stored()).persistKey, bw.b64(next.key));
+  await q.eval(() => document.querySelector('input[type=checkbox]').click());
+  await until('no kept key', async () => !(await stored()).persistKey);
+  await q.close();
+  await reload(p);
+  await until('the list, synced', () => has(p, '#search'));
   assert.equal((await storage(p, 'local')).accounts.length, 3, 'the same vault');
   assert.equal((await stored()).protectedKey, next.protectedKey);
   const find = async (words) => { await p.eval((w) => { const s = document.querySelector('#search'); s.value = w; s.dispatchEvent(new Event('input')); }, words); await until('only that one', async () => (await p.eval(() => [...document.querySelectorAll('button')].filter((b) => b.textContent === 'edit').length)) === 1 && (await text(p)).toLowerCase().includes(words.toLowerCase())); };
