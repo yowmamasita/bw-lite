@@ -2482,11 +2482,19 @@ test('two-step login by email, also after the popup closed to read the mail', as
 
 test('a new device code is asked for', async () => {
   const user = await addUser('nowy.łukasz@site.example', 'master three', { kdf: 0, kdfIterations: 5000 }, { device: '777777' }); // and a letter that a type=email field refuses
-  const p = await popupTab();
+  let p = await popupTab();
   await button(p, 'Vaults (2)');
   await button(p, 'Add vault');
   await form(p, { Server: VAULT, Email: user.email, 'Master password': 'master three', Label: 'Third' });
   await button(p, 'Log in');
+  await shows(p, 'Code emailed to you');
+  await p.close();
+  p = await popupTab(); // back from the mail
+  await shows(p, 'Code emailed to you');
+  const asked = server.log.length;
+  await form(p, { 'Master password': 'master three' });
+  await button(p, 'Send a new code');
+  await until('a login without a code', () => server.log.slice(asked).includes('POST /identity/connect/token'));
   await shows(p, 'Code emailed to you');
   await form(p, { 'Code emailed': '777777' });
   await button(p, 'Log in');
