@@ -326,7 +326,7 @@ export async function saveCipher(s, userKey, item, v, beforeWrite = () => {}) {
       const now = await Promise.race([api(s, '/accounts/profile').then((p) => p.privateKey, () => null), new Promise((r) => { timer = setTimeout(r, 20e3); })]); // a site waits a minute or more for its passkey
       clearTimeout(timer);
       // the site must not get a passkey that may be impossible to open later
-      if (!now) throw new Error(v.passkey ? 'The site was not given this passkey: it was saved, but the server did not answer the check after it. Sync, remove it and try again'
+      if (!now) throw new Error(v.passkey ? 'The site was not given this passkey, because the server did not answer the check after saving it. Try again with Save as new login; the one saved now will not work'
         : 'Saved, but the server did not answer the check after it. Sync and look at the login instead of saving again');
       if (now && !await decrypt(now, userKey).catch(() => null)) throw new Error('The encryption key of this account changed during the save, so other apps cannot open this login. Keep what you entered, log in again with Add vault and save it once more');
     }
