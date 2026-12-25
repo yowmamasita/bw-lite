@@ -419,6 +419,16 @@ await sessionStore.set({ 'b:list': JSON.stringify([{ id: 'b1', name: 'B', userna
 await sendRuntime({ bwliteSubmit: { username: '', password: 'secret' } }, { tab: { id: 7 }, url: 'https://two.example/login' });
 await tabUpdates[0](7, { status: 'complete' }, { id: 7, url: 'https://two.example/home', status: 'complete' });
 assert.ok(sentTabs.length > before, 'the current-origin login can create a save offer');
+{ // a failed login, then another account by its number
+  const page = { tab: { id: 9 }, frameId: 0, url: 'https://two.example/login' };
+  const pending = () => sessionStore.data.get('pending:9');
+  await sendRuntime({ bwliteSubmit: { username: 'frank', password: 'wrong' } }, page);
+  await sendRuntime({ bwliteSubmit: { username: '12345678', password: '' } }, page);
+  assert.equal(pending().offer.username, 'frank', 'a code after the password keeps the offer');
+  await sendRuntime({ bwliteSubmit: { username: '', password: 'theirs' } }, page);
+  assert.deepEqual([pending().offer.username, pending().offer.password], ['12345678', 'theirs']);
+  await sessionStore.remove('pending:9');
+}
 { // a login in a frame: the page around it may have moved on before the offer was stored, or not at all yet
   const get = chrome.tabs.get, bars = () => sentTabs.filter(([id, m]) => id === 8 && m.bwliteBar).length;
   chrome.tabs.get = async (id) => ({ id, url: 'https://two.example/home', status: 'complete' });

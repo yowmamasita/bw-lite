@@ -161,10 +161,11 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
   const prev = old && now - old.at <= 60e3 && old.origin === origin ? old : null;
   if (!password) {
     // The code after a password, sent with the username still on the page or taken for one: the offer stands.
-    if (prev?.offer && (username === prev.username || /^\d{4,10}$/.test(username))) return session.set({ [key]: { ...prev, at: now } });
+    // Digits may also be another account's number, so a password on its own after them goes with them.
+    if (prev?.offer && (username === prev.username || /^\d{4,10}$/.test(username))) return session.set({ [key]: { ...prev, at: now, step: username } });
     return session.set({ [key]: { at: now, username, url, origin } }); // username step of a two-step login
   }
-  username ||= prev?.username || '';
+  username ||= prev?.step || prev?.username || '';
   const v = await vault();
   if (!v.open || v.neverSave.includes(new URL(url).hostname)) return session.remove(key);
   const logins = forSite(v, url);

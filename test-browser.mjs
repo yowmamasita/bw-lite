@@ -98,7 +98,9 @@ const PAGES = {
   '/reuse': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.type='text';pw.name='otp';pw.value='';this.id='verify'">Next</button>`,
   '/number': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.value='';pw.type='number';this.id='verify'">Next</button>`,
   '/masked': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.value='';pw.autocomplete='one-time-code';this.id='verify'">Next</button>`,
-  '/maskedname': `<input id=user name=username><input id=pw type=password name=hotpassword><button id=go onclick="pw.value='';pw.name='userOtp';this.id='verify'">Next</button>`,
+  '/maskedname': `<input id=user name=username><input id=pw type=password name=secret><button id=go onclick="pw.value='';pw.name='userOtp';this.id='verify'">Next</button>`,
+  '/label': `<input id=user name=username><input id=pw type=password name=secret><button id=go onclick="pw.value='';pw.type='text';this.id='verify'">Next</button>`,
+  '/mfapw': `<input id=user name=username><input id=pw type=password name='mfa[password]'><button id=go onclick="history.pushState(0,'','/home')">Sign in</button>`,
   '/retry': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="history.pushState(0,'','/failed');user.value=pw.value=''">Sign in</button>`,
   '/child': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="parent.postMessage('in','*')">Sign in</button>`,
   '/embed': `<iframe id=f src="/child" width=600 height=300></iframe><script>onmessage=(e)=>e.data==='in'&&history.pushState(0,'','/home')</script>`,
@@ -647,7 +649,7 @@ test('a password field reused for a code is not a password', async () => {
   await p.close();
 });
 
-for (const [what, path] of [['turned into a number field', '/number'], ['that asks for a one-time code', '/masked'], ['named like a code', '/maskedname']]) test(`a password field ${what} is not a password`, async () => {
+for (const [what, path] of [['turned into a number field', '/number'], ['that asks for a one-time code', '/masked'], ['named like a code', '/maskedname'], ['only unmasked and emptied', '/label']]) test(`a password field ${what} is not a password`, async () => {
   const p = await visit(url('step', path));
   await submitLogin(p, 'num-user', 'pw-num');
   await p.click('#pw'); await p.type('456456');
@@ -658,6 +660,13 @@ for (const [what, path] of [['turned into a number field', '/number'], ['that as
   assert.equal(Object.values(await storage(w, 'session')).find((v) => v?.kind === 'add').password, 'pw-num');
   await button(w, 'Not now');
   await gone(w);
+  await p.close();
+});
+
+test('a password field with a code-like name is still a password', async () => {
+  const p = await visit(url('step', '/mfapw'));
+  await submitLogin(p, 'mfa-user', 'pw-mfa');
+  await bar(p);
   await p.close();
 });
 

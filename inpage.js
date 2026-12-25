@@ -14,15 +14,21 @@ if (!globalThis.bwliteFill) {
   // ponytail: fields inside shadow DOM aren't seen.
   // Password fields, so one switched to text by a "show password" button still counts. A page may also reuse the element
   // for something else (the code of the next step), which changes more than its type.
-  const passwords = new WeakMap();
+  const passwords = new WeakMap(), submitted = new WeakSet();
   const identity = (i) => [i.name, i.id, i.autocomplete, i.inputMode, i.maxLength, i.placeholder].join('\n');
   // Some sites mask a one-time code like a password. The attribute, because Firefox's property hides that value.
-  const isCode = (i) => /one-time-code/i.test(i.getAttribute('autocomplete')) || /(^|[^a-zA-Z])t?otp|O(TP|tp)|2fa|2FA|mfa|M(FA|fa)/.test(`${i.name} ${i.id}`);
+  const isCode = (i) => {
+    const kind = i.getAttribute('autocomplete') || '', name = `${i.name} ${i.id}`;
+    return /one-time-code/i.test(kind) || (!/password/i.test(kind) && !/passw|pwd/i.test(name) && /(^|[^a-zA-Z])t?otp|O(TP|tp)|2fa|2FA|mfa|M(FA|fa)/.test(name));
+  };
   const isPassword = (i) => !isCode(i) && (i.type === 'password' || (i.type === 'text' && passwords.get(i) === identity(i)));
   const loginFields = (loose) => {
     const root = document.activeElement?.closest('form') || document;
     const all = [...root.querySelectorAll('input')].filter(visible);
-    for (const i of all) if (i.type === 'password') passwords.set(i, identity(i));
+    for (const i of all) {
+      if (i.type === 'password') passwords.set(i, identity(i));
+      else if (!i.value && submitted.has(i)) passwords.delete(i); // submitted, then emptied and unmasked: the next step's field
+    }
     const pw = all.find(isPassword);
     const texts = (pw ? all.slice(0, all.indexOf(pw)) : all).filter((i) => ['text', 'email', 'tel'].includes(i.type) && !isPassword(i));
     const user = pw ? texts.at(-1) : texts.find((i) => i.type === 'email' || /user|email|login/i.test(i.autocomplete + i.name + i.id)) || (loose && texts.length === 1 ? texts[0] : undefined);
@@ -106,6 +112,7 @@ if (!globalThis.bwliteFill) {
   function capture() {
     const { all, user } = loginFields(true);
     const pws = all.filter((i) => isPassword(i) && i.value);
+    for (const i of pws) submitted.add(i);
     const username = user?.value.trim() || '';
     // no password yet: the username step of a two-step login, remembered for the password step
     if (pws.length || username) chrome.runtime.sendMessage({ bwliteSubmit: { username, password: pws.at(-1)?.value || '', href: location.href } }).catch(() => {});
