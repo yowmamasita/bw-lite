@@ -56,9 +56,10 @@ if (!globalThis.bwliteFill) {
       && !(isCode(i) && (/one-time-code/i.test(kind(i)) || !/user/i.test(i.name + i.id))));
     const named = texts.find(isName);
     // the last one before the password, but a display name is not the username where another field clearly is
-    const marked = (i) => /\busername\b/i.test(kind(i)), clear = (i) => i.type === 'email' || /mail|username|userid/i.test(kind(i) + i.name + i.id) || /user[-_](name|id)$|^(user|login|account)$|\[(user|login|account)\]$/i.test(i.name || i.id);
+    const marked = (i) => /\busername\b/i.test(kind(i)), clear = (i) => i.type === 'email' || /mail|username|userid/i.test(kind(i) + i.name + i.id) || /user[-_](name|id)$|^(user|login)$|\[(user|login)\]$/i.test(i.name || i.id);
+    const account = (i) => /^account$|\[account\]$/i.test(i.name || i.id); // or the company's, before a phone number
     const last = (test) => texts.findLast((i) => test(i) && !isCode(i)); // a code only where there is nothing else
-    const user = pw ? last(marked) || (reading && all.find((i) => beside(i) && marked(i) && i.value)) || last(clear) || last(() => true) || texts.at(-1)
+    const user = pw ? last(marked) || (reading && all.find((i) => beside(i) && marked(i) && i.value)) || last(clear) || last((i) => i.type === 'tel') || last(account) || last(() => true) || texts.at(-1)
       || (reading && fields.length > 1 && [...root.querySelectorAll('input[type=hidden]')].find((i) => beside(i) && i.value && /^(user(name)?|login|e?mail)$/i.test(i.name))) || undefined : named || (loose && texts.length === 1 ? texts[0] : undefined);
     return { fields, user, pw, guess: !pw && user !== named };
   };
@@ -79,6 +80,7 @@ if (!globalThis.bwliteFill) {
   globalThis.bwliteFill = (username, password, code) => {
     const { user, pw, fields } = loginFields(true);
     if (refuses(user, pw, fields) || (pw && password && !fits(pw, password))) return false;
+    if (pw && password === null) return false; // the shortcut: only a username, only where no password is asked for
     if (pw?.value && !password && ours.get(pw) !== pw.value) return false; // its username beside another login's password
     let filled = false;
     const set = (el, v) => {
@@ -171,7 +173,7 @@ if (!globalThis.bwliteFill) {
     // a password filled from the vault is saved already, whoever's it is
     // (and a nameless field before a new one may be the old one, shown)
     const unsure = pws.some(unclear) || (!!user && nameless(user) && (pws.length > 1 || /new-password/i.test(pws[0] && kind(pws[0])))) || fromVault.has(pws.at(-1)?.value);
-    if (!unsure) for (const i of pws) left.set(i, i.value);
+    for (const i of pws) if (!unclear(i)) left.set(i, i.value); // one from the vault too: the page may reuse its field
     if (pws.length) sent = pws.at(-1).value;
     const username = user && !(isCode(user) && (pws.length ? /^\d+$/.test(user.value) : !user.value.includes('@'))) ? user.value.trim() : '';
     // no password yet: the username step of a two-step login, remembered for the password step
@@ -180,6 +182,13 @@ if (!globalThis.bwliteFill) {
   document.addEventListener('submit', capture, true);
   document.addEventListener('keydown', (e) => e.key === 'Enter' && e.target instanceof HTMLInputElement && capture(), true);
   document.addEventListener('click', (e) => e.isTrusted && e.target.closest?.('button, input[type=submit], [role=button]') && capture(), true);
+
+  // Leaving by a link ("Forgot password?") submits nothing: takes back what a click on Show sent.
+  document.addEventListener('click', (e) => {
+    const a = e.isTrusted && e.target.closest?.('a[href]');
+    if (!a || a.closest('button, [role=button]') || !/^https?:$/.test(a.protocol) || a.href.split('#')[0] === location.href.split('#')[0]) return;
+    if (loginFields(true, true).fields.some((i) => i.value)) send({ username: '', password: '', unfinished: true });
+  }, true);
 
   // --- the save bar, top frame only
   let bar, barKey;

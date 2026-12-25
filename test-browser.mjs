@@ -106,6 +106,8 @@ const FILL = [
   ['company first', `<input id=company name=login_company><input id=f1 name=kunde><input id=pw type=password name=password>`, [], '#pw', { company: '', f1: 'U', pw: 'P' }],
   ['company last', `<input id=f1 name=account><input id=company name=login_company><input id=pw type=password name=password>`, [], '#pw', { f1: 'U', company: '', pw: 'P' }],
   ['company_login first', `<input id=company name=company_login><input id=f1 name=kunde><input id=pw type=password name=password>`, [], '#pw', { company: '', f1: 'U', pw: 'P' }],
+  ['company account, then phone number', `<input id=company name=account value=acme><input id=f1 type=tel name=phone><input id=pw type=password name=password>`, [], '#pw', { company: 'acme', f1: 'U', pw: 'P' }],
+  ['email and phone number', `<input id=f1 type=email name=email><input id=phone type=tel name=phone><input id=pw type=password name=password>`, [], '#pw', { f1: 'U', phone: '', pw: 'P' }],
   ['email and tenant', `<input id=f1 type=email name=email><input id=tenant name=tenant_account><input id=pw type=password name=password>`, [], '#pw', { f1: 'U', tenant: '', pw: 'P' }],
   ['display name', `<input id=f1 type=email name=email><input id=nick name=display_name><input id=pw type=password name=password>`, [], '#pw', { f1: 'U', nick: '', pw: 'P' }],
   ['new-password against autofill, on the username', `<input id=f1 name=username autocomplete=new-password><input id=pw type=password name=password>`, [], '#pw', { f1: 'U', pw: 'P' }],
@@ -173,6 +175,7 @@ const PAGES = {
   '/newpw': `<form method=post action=/welcome><input id=pw type=password autocomplete=new-password><input id=again type=password autocomplete=new-password><button id=go>Save</button></form>`,
   '/chosenshow': `<form method=post action=/welcome><input name=username value=m1 readonly><input id=pw type=password name=password><button type=button id=show onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;pw.replaceWith(n)">Show</button><button id=go>Sign in</button></form>`,
   '/showold': `<form method=post action=/welcome><input id=user name=username><input id=old type=password name=current><button type=button id=show onclick="const n=old.cloneNode();n.type='text';n.value=old.value;old.replaceWith(n)">Show</button><input id=pw type=password name=password><button id=go>Change</button></form>`,
+  '/forgot': `<form method=post action=/welcome><input id=user name=username><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><a id=forgot href=/plain>Forgot password?</a><button id=go>Sign in</button></form>`,
   '/newsletter': `<form><input id=news type=email name=newsletter></form><div><input id=phone type=tel name=phone><input id=pw type=password name=password><button id=go onclick="history.pushState(0,'','/home')">Sign in</button></div>`,
   '/step2id': `<form method=post action=/welcome><input type=hidden name=user value=48291><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
   '/hiddenplain': `<form method=post action=/welcome><input type=hidden name=username value=bob@fixed><input type=password id=old><input type=password id=pw><button id=go>Change</button></form>`,
@@ -612,6 +615,9 @@ test('shortcut fills the top login, but never a re-prompt one, and survives a st
   p = await shortcut('site');
   await sleep(500);
   assert.equal(await value(p, '#pw'), ''); // not the next login's
+  await p.close();
+  p = await shortcut('site', '/step1'); // no password asked for: its username can go in
+  await until('the username', async () => (await value(p, '#user')) === 'ben');
   await p.close();
   // the only one there is, but the browser filled another login: not its username beside that password
   await s.eval(async (k) => {
@@ -1236,6 +1242,38 @@ test('a recovery code typed into the password field that was shown and emptied i
   await p.click('#verify');
   await sleep(200);
   assert.ok(!JSON.stringify(await storage(s, 'session')).includes('ABCD-EFGH'));
+  await p.close(); await s.close();
+});
+
+test('a password field filled from the vault and reused for a recovery code is no password any more', async () => {
+  const s = await popupTab(), p = await visit(url('site', '/label'));
+  await menuOf(p, '#user');
+  await clickInMenu(p);
+  await until('the fill', async () => (await value(p, '#pw')) === 'pw-ben');
+  await p.click('#go');
+  await p.click('#pw');
+  await sleep(150);
+  assert.equal(await has(p, 'bwlite-menu'), false);
+  await p.type('ABCD-EFGH');
+  await p.click('#verify');
+  await p.eval(() => { history.pushState(0, '', '/home'); });
+  await sleep(300);
+  assert.equal(await has(p, 'bwlite-save'), false);
+  assert.ok(!JSON.stringify(await storage(s, 'session')).includes('ABCD-EFGH'));
+  await p.close(); await s.close();
+});
+
+test('leaving by "Forgot password?" after Show offers nothing', async () => {
+  const s = await popupTab(), p = await visit(url('step', '/forgot'));
+  await p.click('#user'); await p.type('forgetful');
+  await p.click('#pw'); await p.type('pw-half');
+  await p.press('Escape');
+  await p.click('#show');
+  await p.click('#forgot');
+  await waitAt(p, '/plain');
+  await sleep(300);
+  assert.equal(await has(p, 'bwlite-save'), false);
+  assert.ok(!JSON.stringify(await storage(s, 'session')).includes('pw-half'));
   await p.close(); await s.close();
 });
 
@@ -2273,6 +2311,20 @@ test('passkey: a window opened on a stale vault shows what the sync brings', asy
   await shows(w, 'Passkeys for hidden.example');
   server.delay = null;
   await button(w, 'Use');
+  assert.ok((await answer(p)).real);
+  await gone(w);
+  // unlocked and stale: the sync redraws the list, and the button in focus stays in focus
+  await s.eval(async () => { const { accounts } = await chrome.storage.local.get('accounts'); await chrome.storage.local.set({ accounts: accounts.map((a) => ({ ...a, lastSync: 1 })) }); });
+  const later = new Promise((r) => (release = r));
+  server.delay = (path) => path === '/api/sync' && later;
+  w = await nextWindow('#pk=', () => start(p, GET));
+  await shows(w, 'Passkeys for hidden.example');
+  await w.eval(() => { const x = [...document.querySelectorAll('button')].find((y) => y.textContent === 'Use'); x.focus(); window.before = x; });
+  release();
+  await until('the redraw', () => w.eval(() => !window.before.isConnected));
+  server.delay = null;
+  assert.equal(await w.eval(() => document.activeElement.textContent), 'Use');
+  await w.press('Enter');
   assert.ok((await answer(p)).real);
   await gone(w);
   await p.close();
