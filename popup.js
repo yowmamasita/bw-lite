@@ -223,11 +223,13 @@ async function migrate() {
 }
 
 // "Never lock" (like Bitwarden's Never timeout) also keeps the key in local storage so it survives a browser restart.
-async function setKey(a, key) {
+// from: the protected key it was unlocked from.
+async function setKey(a, key, from) {
   await withStateLock(async () => {
     const latest = normalizedAccounts((await local.get('accounts')).accounts);
     if (!latest.some((x) => x.id === a.id)) return;
     adoptAccounts(latest);
+    if (from && acct(a.id).protectedKey !== from) throw new Error('Logged in again in another window meanwhile; try once more');
     const current = acct(a.id);
     const k = bw.b64(key);
     const { neverLock } = await local.get('neverLock');
@@ -245,6 +247,7 @@ async function setKey(a, key) {
     if (had && had !== k) { // logged in again after a change of keys elsewhere: the old list must not pass for the new key's
       delete lists[a.id];
       await session.remove(`${a.id}:list`);
+      await local.remove([`${a.id}:index4`, `${a.id}:profile`]);
     }
     await session.set({ [`${current.id}:key`]: k });
   });
@@ -477,7 +480,7 @@ function unlockView() {
       e.preventDefault();
       run(btn, err, async () => {
         const opened = await Promise.all(todo.map((a) =>
-          bw.unlock(pw.value, a.email, a.kdf, a.protectedKey).then((k) => setKey(a, k)).then(() => true, (e) => e)));
+          ((from) => bw.unlock(pw.value, a.email, a.kdf, from).then((k) => setKey(a, k, from)))(a.protectedKey).then(() => true, (e) => e)));
         if (!opened.includes(true)) throw new Error([...new Set(opened.map((e) => e?.message || String(e)))].join('\n'));
         const problems = await loadVaults();
         vaultView();
@@ -668,6 +671,8 @@ async function saveItem(a, item, value, authorize = async () => true) {
   // raw cipher here would turn a concurrent edit into an overwrite instead
   // of letting the server's lastKnownRevisionDate reject it.
   if (!await authorize()) return saved;
+  // reading the answer needs it; found out only after sending, trying again would make a second login
+  if (!(await local.get(`${a.id}:profile`))[`${a.id}:profile`]) throw new Error('This vault has not been downloaded yet; sync and try again');
   let raw;
   try {
     raw = await bw.saveCipher(sess(a), keys[a.id], item, value); // outside the lock, like syncAccount
@@ -806,7 +811,7 @@ function vaultView() {
         const latest = normalizedAccounts((await local.get('accounts')).accounts);
         const held = await session.get(latest.map((a) => `${a.id}:key`));
         const next = latest.map((a) => {
-          const copy = { ...a }, key = keys[a.id] && held[`${a.id}:key`];
+          const copy = { ...a }, key = held[`${a.id}:key`];
           if (neverLock.checked && key) copy.persistKey = key;
           else delete copy.persistKey;
           return copy;
@@ -908,7 +913,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   let other = false; // another window changed a list
   for (const [k, v] of Object.entries(changes)) { // or logged in again with a new key
     const id = k.endsWith(':key') && k.slice(0, -4), key = id && keys[id] && keyBytes(v.newValue);
-    if (key) keys[id] = key;
+    if (key && bw.b64(key) !== bw.b64(keys[id])) (keys[id] = key, delete lists[id], other = true);
   }
   for (const [k, v] of Object.entries(changes)) {
     const id = k.endsWith(':list') && k.slice(0, -5);

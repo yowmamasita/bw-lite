@@ -286,6 +286,11 @@ export async function saveCipher(s, userKey, item, v) {
   // Upgraded to V2 in another app while logged in here: the server would take what the old key encrypts, and no app could open it.
   const v2 = isV2(userKey);
   if (!!(await api(s, '/accounts/profile')).privateKey?.startsWith('7.') !== v2) throw new Error(UPGRADED);
+  // A form opened before the account got a new key: what it holds is under the old one, which no app could open any more.
+  if (item?.key && !item.raw.organizationId) {
+    const own = item.raw.key ? await decrypt(item.raw.key, userKey).catch(() => null) : userKey;
+    if (!own || b64(own) !== b64(item.key)) throw new Error('This login was opened with an older vault key; sync and try again');
+  }
   const sealed = item ? isSealed(item.raw) : v2; // one that isn't stays that way; the other apps read both
   const key = item?.key || (sealed ? crypto.getRandomValues(new Uint8Array(64)) : userKey);
   const e = (x) => (x ? encrypt(x, key) : null);

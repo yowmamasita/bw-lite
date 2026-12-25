@@ -2606,16 +2606,27 @@ test('an account on V2 encryption: log in, fill the list, save, edit, reopen, an
   await shows(p, 'server is down');
   const session = await storage(p, 'session');
   assert.deepEqual([session[`${id}:key`], session[`${id}:list`]], [bw.b64(next.key), undefined]);
-  server.fail = null;
-  // a window opened before that keeps the new key, not its old one
+  // nothing can be saved to a vault that isn't there yet: it would arrive, look failed, and be sent again
+  await reload(p);
+  const asked = server.log.length;
+  await until('the list', () => has(p, '#search'));
+  await button(p, 'new');
+  await p.eval((v) => { const s = document.querySelector('select'); s.value = v; s.dispatchEvent(new Event('change')); }, id);
+  await form(p, { Name: 'Twice', Password: 'x' });
+  await button(p, 'Save');
+  await shows(p, 'not been downloaded yet');
+  assert.ok(!server.log.slice(asked).includes('POST /api/ciphers'));
+  // the window opened before that no longer shows the old list, and keeps the new key, not its old one
+  await until('the old list to go', async () => !(await text(q)).includes('UPGRADED') && !(await text(q)).includes('Upgraded'));
   await q.eval(() => document.querySelector('input[type=checkbox]').click());
   await until('the kept key', async () => (await stored()).persistKey);
   assert.equal((await stored()).persistKey, bw.b64(next.key));
   await q.eval(() => document.querySelector('input[type=checkbox]').click());
   await until('no kept key', async () => !(await stored()).persistKey);
   await q.close();
+  server.fail = null;
   await reload(p);
-  await until('the list, synced', () => has(p, '#search'));
+  await until('the list, synced', async () => (await storage(p, 'session'))[`${id}:list`]);
   assert.equal((await storage(p, 'local')).accounts.length, 3, 'the same vault');
   assert.equal((await stored()).protectedKey, next.protectedKey);
   const find = async (words) => { await p.eval((w) => { const s = document.querySelector('#search'); s.value = w; s.dispatchEvent(new Event('input')); }, words); await until('only that one', async () => (await p.eval(() => [...document.querySelectorAll('button')].filter((b) => b.textContent === 'edit').length)) === 1 && (await text(p)).toLowerCase().includes(words.toLowerCase())); };

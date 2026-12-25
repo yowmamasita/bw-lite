@@ -187,6 +187,8 @@ console.log('argon2id ok');
 
   // a key from before an upgrade, or the other way round, writes nothing
   sent = null;
+  await assert.rejects(bw.saveCipher(s, other, login, { ...login, password: 'x' }), /older vault key/);
+  await assert.rejects(bw.saveCipher(s, other, { ...list[1] }, { ...list[1], password: 'x' }), /older vault key/);
   await assert.rejects(bw.saveCipher(s, orgKey, null, { name: 'x', uris: [] }), /upgraded in another app/);
   privateKey = '2.a|b|c';
   await assert.rejects(bw.saveCipher(s, key, null, { name: 'x', uris: [] }), /Log in again/);
