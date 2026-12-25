@@ -292,6 +292,7 @@ export async function saveCipher(s, userKey, item, v, beforeWrite = () => {}) {
   // The account may have a new key by now (upgraded to V2 or changed in another app): the server would take what the old one
   // encrypts, and no app could open it. The key that opens the account's private key is the right one.
   const v2 = isV2(userKey), { privateKey } = await api(s, '/accounts/profile');
+  if (privateKey === undefined) throw new Error('The server did not answer as a Bitwarden server does. Nothing was saved; try again'); // null: an account without one
   if (privateKey) await decrypt(privateKey, userKey).catch(() => { throw new Error(CHANGED); });
   // A form opened before the account got a new key: what it holds is under the old one, which no app could open any more.
   if (item?.key && !item.raw.organizationId) {
