@@ -95,7 +95,7 @@ console.log('argon2id ok');
 const jwt = `x.${Buffer.from(JSON.stringify({ sub: 'user' })).toString('base64url')}.x`;
 const oldFetch = globalThis.fetch;
 let savedBody;
-globalThis.fetch = async (_url, options) => (savedBody = JSON.parse(options.body), { ok: true, text: async () => JSON.stringify({ id: 'saved' }) });
+globalThis.fetch = async (_url, options) => (options.body && (savedBody = JSON.parse(options.body)), { ok: true, text: async () => JSON.stringify({ id: 'saved' }) });
 const rawUnknown = { id: 'raw', revisionDate: '1', type: 1, data: { opaque: 'keep' }, login: {} };
 await bw.saveCipher({ server: 'https://vault.example', tokens: { access: jwt, expires: Date.now() + 60e3 } }, k,
   { id: 'raw', raw: rawUnknown, key: k, password: 'old', uris: [] },
@@ -114,6 +114,19 @@ await bw.saveCipher({ server: 'https://vault.example', tokens: { access: jwt, ex
   await assert.rejects(bw.login('https://vault.example', 'a@b.c', 'pw', 'd'), /Could not reach the server/);
   globalThis.fetch = async (u) => (String(u).includes('prelogin') ? answer(200, { kdf: 0, kdfIterations: 5000 }) : answer(400, { TwoFactorProviders2: { 7: null } }));
   await assert.rejects(bw.login('https://vault.example', 'a@b.c', 'pw', 'd'), /Only authenticator-app 2FA/);
+  { // the server's salt is used, now and when unlocking later; an email outside Latin-1 can log in
+    const kdf = { kdf: 0, kdfIterations: 5000 }, mail = 'zoë.łukasz@site.example', key = crypto.getRandomValues(new Uint8Array(64));
+    const protectedKey = await bw.encrypt(key, await bw.stretch(await bw.makeMasterKey('pw', 'old@site.example', kdf)));
+    let sent;
+    globalThis.fetch = async (u, o) => (String(u).includes('prelogin') ? answer(200, { ...kdf, salt: 'old@site.example' })
+      : (sent = o.headers['Auth-Email'], answer(200, { Key: protectedKey, access_token: 'a', refresh_token: 'r', expires_in: 3600 })));
+    const r = await bw.login('https://vault.example', mail, 'pw', 'd');
+    assert.deepEqual(r.userKey, key, 'salt from the server');
+    assert.deepEqual(await bw.unlock('pw', mail, r.kdf, r.protectedKey), key, 'and it is kept for unlocking');
+    assert.equal(Buffer.from(sent, 'base64url').toString(), mail);
+  }
+  globalThis.fetch = async (u) => (String(u).includes('prelogin') ? answer(200, { kdf: 0, kdfIterations: 5000 }) : answer(400, { ErrorModel: { Message: 'Please update your app to continue using Bitwarden' } }));
+  await assert.rejects(bw.login('https://vault.example', 'a@b.c', 'pw', 'd'), /new encryption \(V2\)/, 'updating BW Lite would not help');
 }
 globalThis.fetch = oldFetch;
 assert.deepEqual(savedBody.data, { opaque: 'keep' }, 'unknown cipher fields survive an edit');
@@ -183,7 +196,7 @@ assert.deepEqual(bw.forSite(grouped, 'https://shared.example/', (i) => perVaultE
 { // an edited URL keeps the match type of the URL in its place
   const k = crypto.getRandomValues(new Uint8Array(64)), realFetch = globalThis.fetch;
   let body;
-  globalThis.fetch = async (_, o) => ((body = JSON.parse(o.body)), { ok: true, text: async () => '{}' });
+  globalThis.fetch = async (_, o) => (o.body && (body = JSON.parse(o.body)), { ok: true, text: async () => '{}' });
   const s = { server: 'https://vault.example', tokens: { access: `x.${btoa('{"sub":"u"}')}.y`, expires: Infinity } };
   const old = { id: 'c', key: k, uris: ['https://old.example'], raw: { id: 'c', login: { uris: [{ uri: '2.x', match: 3 }] } } };
   await bw.saveCipher(s, k, old, { name: 'n', uris: ['https://new.example'] }).finally(() => (globalThis.fetch = realFetch));

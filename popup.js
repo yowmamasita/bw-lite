@@ -383,7 +383,7 @@ function refreshView() {
 function loginView() {
   if (mode === 'save') return closeSave();
   const server = h('input', { value: accounts.at(-1)?.server || 'https://vault.bitwarden.com', required: true });
-  const email = h('input', { type: 'email', required: true });
+  const email = h('input', { inputMode: 'email', required: true }); // not type=email: that refuses letters like ł
   const pw = h('input', { type: 'password', required: true });
   const label = h('input', { placeholder: 'Defaults to the email' });
   const code = h('input', { autocomplete: 'one-time-code' });

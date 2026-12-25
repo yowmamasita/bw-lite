@@ -30,8 +30,9 @@ export function urls(server) {
 
 // --- keys ---------------------------------------------------------------
 
+// kdf.salt: what the server says the account is salted with; without one it is the email.
 export async function makeMasterKey(password, email, kdf) {
-  const salt = te.encode(email.trim().toLowerCase());
+  const salt = te.encode(kdf.salt || email.trim().toLowerCase());
   if (kdf.kdf === 0) {
     const k = await subtle.importKey('raw', te.encode(password), 'PBKDF2', false, ['deriveBits']);
     return new Uint8Array(await subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: kdf.kdfIterations }, k, 256));
@@ -53,6 +54,10 @@ export const stretch = async (mk) => concat(await hmac(mk, concat(te.encode('enc
 
 // --- EncString (type 2: AES-256-CBC + HMAC-SHA256; type 4: RSA-OAEP-SHA1) ---
 
+// Accounts made or upgraded since late 2026 (Bitwarden, Vaultwarden 1.38) use type 7. Servers refuse them to clients that say
+// they are older than 2026.10.1, so don't raise the version in CLIENT before this file can open and write type 7.
+export const V2 = "This account uses Bitwarden's new encryption (V2), which BW Lite can't open yet";
+
 // Imported CryptoKeys per key object: a vault decrypt reuses the same few keys thousands of times.
 const keyCache = new WeakMap();
 function cryptoKeys(key) {
@@ -65,6 +70,7 @@ function cryptoKeys(key) {
 
 export async function decrypt(s, key) {
   const [type, rest] = [s.slice(0, s.indexOf('.')), s.slice(s.indexOf('.') + 1)];
+  if (type === '7') throw new Error(V2);
   if (type !== '2') throw new Error(`Unsupported EncString type ${type}`);
   const [iv, ct, mac] = rest.split('|').map(unb64);
   const [aes, hmacKey] = await cryptoKeys(key);
@@ -98,7 +104,7 @@ export async function prelogin(server, email) {
   const { identity, api } = urls(server);
   for (const base of [identity, api]) {
     const r = await post(`${base}/accounts/prelogin`, JSON.stringify({ email }), { 'Content-Type': 'application/json' });
-    if (r.ok) return { kdf: r.json.kdf, kdfIterations: r.json.kdfIterations, kdfMemory: r.json.kdfMemory, kdfParallelism: r.json.kdfParallelism };
+    if (r.ok) return { kdf: r.json.kdf, kdfIterations: r.json.kdfIterations, kdfMemory: r.json.kdfMemory, kdfParallelism: r.json.kdfParallelism, ...(r.json.salt && { salt: r.json.salt }) };
   }
   throw new Error('Could not reach the server (prelogin failed)');
 }
@@ -117,7 +123,7 @@ export async function login(server, email, password, deviceId, code, remember) {
   if (code?.kind === '2fa') body.append('twoFactorToken', code.value), body.append('twoFactorProvider', '0'), body.append('twoFactorRemember', '1');
   else if (remember) body.append('twoFactorToken', remember), body.append('twoFactorProvider', '5'); // 5 = remember; a stale one gets the 2FA prompt again
   if (code?.kind === 'device') body.append('newDeviceOtp', code.value);
-  const authEmail = btoa(email).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const authEmail = b64(te.encode(email)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const r = await post(`${urls(server).identity}/connect/token`, body, { 'Content-Type': 'application/x-www-form-urlencoded', 'Auth-Email': authEmail });
   const j = r.json;
   if (!r.ok) {
@@ -127,7 +133,8 @@ export async function login(server, email, password, deviceId, code, remember) {
       throw Object.assign(new Error('Authenticator code'), { need: '2fa' });
     }
     if (/new device/i.test(JSON.stringify(j))) throw Object.assign(new Error('Code emailed to you'), { need: 'device' });
-    throw new Error(j.ErrorModel?.Message || j.errorModel?.message || j.message || j.error_description || `Login failed (${r.status})`);
+    const message = j.ErrorModel?.Message || j.errorModel?.message || j.message || j.error_description || `Login failed (${r.status})`;
+    throw new Error(/^please update your app/i.test(message) ? V2 : message);
   }
   const protectedKey = j.Key || j.key;
   return { kdf, protectedKey, userKey: await decrypt(protectedKey, await stretch(mk)), tokens: tokens(j), twoFactorToken: j.TwoFactorToken || j.twoFactorToken };
@@ -202,6 +209,8 @@ export async function saveCipher(s, userKey, item, v) {
   if (item?.raw?.edit === false) throw new Error('This login is read-only');
   if (item && (!item.raw || typeof item.raw !== 'object' || !item.id)) throw new Error('Login data is incomplete; sync and try again');
   if (!v || !Array.isArray(v.uris)) throw new Error('Login URLs are invalid');
+  // Upgraded to V2 in another app while logged in here: the server would take what the old key encrypts, and no app could open it.
+  if ((await api(s, '/accounts/profile')).privateKey?.startsWith('7.')) throw new Error(V2);
   const key = item?.key || userKey;
   const e = (x) => (x ? encrypt(x, key) : null);
   const c = item ? structuredClone(item.raw) : { type: 1, organizationId: null, folderId: null, favorite: false, reprompt: 0, login: {} };

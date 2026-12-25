@@ -40,6 +40,8 @@ Your master password never leaves the popup. The vault key and the decrypted lis
 
 Secure notes, cards and identities aren't supported and stay hidden. Two-step login works with authenticator apps and Bitwarden's emailed new device codes.
 
+Accounts on Bitwarden's new V2 encryption don't work yet: BW Lite says so when you log in. New accounts on bitwarden.com and on Vaultwarden 1.38 or later use it; accounts made before that keep working until they are upgraded.
+
 ## Development
 
 ```sh

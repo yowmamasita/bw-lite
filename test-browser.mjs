@@ -78,6 +78,7 @@ async function vaultServer(q, r) {
   }
   if (synced) return send(200, synced);
   const user = users.get(JSON.parse(Buffer.from(q.headers.authorization.split('.')[1], 'base64url')).sub);
+  if (path === '/api/accounts/profile') return send(200, { privateKey: user.privateKey });
   const [, id, action] = path.match(/^\/api\/ciphers(?:\/([\w-]+))?(?:\/(\w+))?$/) || [];
   const stored = user.ciphers.get(id);
   if (action === 'delete') return stored.deletedDate = revision(), send(200);
@@ -2401,7 +2402,7 @@ test('logging in to an added vault again repairs it, with the remembered second 
 });
 
 test('a new device code is asked for', async () => {
-  const user = await addUser('new@site.example', 'master three', { kdf: 0, kdfIterations: 5000 }, { device: '777777' });
+  const user = await addUser('nowy.łukasz@site.example', 'master three', { kdf: 0, kdfIterations: 5000 }, { device: '777777' }); // and a letter that a type=email field refuses
   const p = await popupTab();
   await button(p, 'Vaults (2)');
   await button(p, 'Add vault');
@@ -2415,6 +2416,22 @@ test('a new device code is asked for', async () => {
   await button(p, 'Remove', 2);
   await button(p, 'Sure?');
   await until('two vaults', async () => (await storage(p, 'local')).accounts.length === 2);
+  await p.close();
+});
+
+test('an account upgraded to V2 encryption elsewhere: says so and saves nothing with the old key', async () => {
+  const p = await popupTab(), old = [work.privateKey, ben.privateKey], count = work.ciphers.size + ben.ciphers.size;
+  work.privateKey = ben.privateKey = '7.AAAA';
+  try {
+    await button(p, 'new'); // before any sync could tell
+    await form(p, { Name: 'Lost', Username: 'x', Password: 'y' });
+    await button(p, 'Save');
+    await shows(p, 'new encryption (V2)');
+    await button(p, 'Cancel');
+    await button(p, 'sync');
+    await shows(p, 'new encryption (V2)');
+    assert.equal(work.ciphers.size + ben.ciphers.size, count, 'nothing sent');
+  } finally { [work.privateKey, ben.privateKey] = old; }
   await p.close();
 });
 
