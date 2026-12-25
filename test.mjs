@@ -31,6 +31,7 @@ for (const n of [0, 1, 127, 128, 129, 256, 257, 1000]) {
   const data = nodeCrypto.randomBytes(n);
   assert.equal(hex(blake2b(data)), nodeCrypto.createHash('blake2b512').update(data).digest('hex'), `blake2b of ${n} bytes`);
 }
+assert.throws(() => blake2b(new Uint8Array(1), 65), /length/);
 const kdfHex = async (password, kdfIterations, kdfMemory, kdfParallelism) =>
   hex(await bw.makeMasterKey(password, ' Me@Example.com', { kdf: 1, kdfIterations, kdfMemory, kdfParallelism }));
 // made with hash-wasm 4.12.0, which releases up to 0.4.1 used
@@ -49,7 +50,7 @@ if (nodeCrypto.argon2Sync) {
     }
   }
 } else console.log('no native Argon2 in this Node: fixed vectors only');
-for (const bad of [{ iterations: 0 }, { memory: 31 }, { parallelism: 0 }, { iterations: undefined }, { memory: NaN }, { memory: 64.5 }]) {
+for (const bad of [{ iterations: 0 }, { memory: 31 }, { parallelism: 0 }, { iterations: undefined }, { memory: NaN }, { memory: 64.5 }, { memory: 4096 * 1024 }, { length: 3 }]) {
   await assert.rejects(argon2id(new Uint8Array(8), new Uint8Array(32), { iterations: 1, memory: 64, parallelism: 4, ...bad }), /Bad Argon2 settings/);
 }
 console.log('argon2id ok');

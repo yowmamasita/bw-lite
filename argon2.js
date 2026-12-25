@@ -11,6 +11,7 @@ const SIGMA = ['0123456789abcdef', 'ea489fd61c02b753', 'b8c052fdae367194', '7931
 const MIX = [[0, 4, 8, 12], [1, 5, 9, 13], [2, 6, 10, 14], [3, 7, 11, 15], [0, 5, 10, 15], [1, 6, 11, 12], [2, 7, 8, 13], [3, 4, 9, 14]];
 
 export function blake2b(data, length = 64) {
+  if (!(length >= 1 && length <= 64)) throw new Error('Bad BLAKE2b length');
   const h = BigUint64Array.from(IV), v = new BigUint64Array(16); // typed arrays wrap sums to 64 bits
   h[0] ^= 0x01010000n ^ BigInt(length);
   const blocks = Math.max(1, Math.ceil(data.length / 128));
@@ -123,8 +124,10 @@ let compiled; // kept between derivations; the memory isn't
 // password, salt: bytes; memory in KiB. Resolves to `length` bytes.
 export async function argon2id(password, salt, { iterations, memory, parallelism, length = 32 }) {
   // The server picks these numbers, so refuse anything the RFC doesn't allow instead of deriving a weak key from it.
-  if (![iterations, memory, parallelism].every(Number.isSafeInteger) || iterations < 1 || iterations > 0xffffffff
-    || parallelism < 1 || parallelism > 0xffffff || memory < 8 * parallelism || memory > 0xffffffff) throw new Error('Bad Argon2 settings');
+  // Memory stops just short of the 4 GiB that WebAssembly can address (Bitwarden allows up to 1 GiB).
+  if (![iterations, memory, parallelism, length].every(Number.isSafeInteger) || iterations < 1 || iterations > 0xffffffff
+    || parallelism < 1 || parallelism > 0xffffff || memory < 8 * parallelism || memory > 0x3fffc0
+    || length < 4 || length > 0xffffffff) throw new Error('Bad Argon2 settings');
   const segment = Math.floor(memory / (4 * parallelism)), lane = segment * 4, total = lane * parallelism;
   const m = new WebAssembly.Memory({ initial: Math.ceil((FIRST + total * BLOCK) / 65536) });
   const { exports: { f: compress } } = await WebAssembly.instantiate(await (compiled ||= WebAssembly.compile(compressModule())), { e: { m } });
