@@ -135,6 +135,10 @@ const PAGES = {
   '/nofill': `<form method=post action=/welcome><input id=user name=username autocomplete=new-password><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
   '/otherid': `<form method=post action=/welcome><input id=current type=password name=currentPassword><button type=button id=show onclick="const c=document.getElementById('current'),n=c.cloneNode();n.type='text';n.id='currentVisible';n.value=c.value;c.replaceWith(n)">Show</button><input id=pw type=password name=newPassword autocomplete=new-password><button id=go>Change</button></form>`,
   '/verify': `<form method=post action=/welcome><input id=pw type=password name=verificationCode inputmode=numeric maxlength=6><button id=go>Verify</button></form>`,
+  '/register': `<form method=post action=/welcome><input id=mail type=email name=email><input id=nick name=user_name><input id=pw type=password name=password><input id=again type=password name=confirm><button id=go>Register</button></form>`,
+  '/starred': `<form method=post action=/welcome><input name=email value="l***@step.example" readonly><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
+  '/barenew': `<form method=post action=/welcome><input type=password><button type=button id=show onclick="const p=this.form.querySelector('input'),n=document.createElement('input');n.value=p.value;p.replaceWith(n)">Show</button><input id=pw type=password autocomplete=new-password><input id=again type=password autocomplete=new-password><button id=go>Change</button></form>`,
+  '/justcode': `<form method=post action=/welcome><input id=pw type=password name=code inputmode=numeric maxlength=6><button id=go>Verify</button></form>`,
   '/company2': `<form method=post action=/welcome><input id=company name=login_company><input id=acct name=kunde><input id=pw type=password name=password><button id=go>Sign in</button></form>`,
   '/recovery': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.type='text';pw.name='recovery_code';pw.value='';this.id='verify'">Next</button>`,
   '/swap2': `<form method=post action=/welcome><input id=user type=email name=email><input id=pw type=password name=user[password]><button type=button id=show onclick="const n=pw.cloneNode();n.type='text';n.value=pw.value;pw.replaceWith(n)">Show</button><button id=go>Sign in</button></form>`,
@@ -1025,14 +1029,67 @@ test('Fill keeps out of the new password when the current one was shown in a fie
   await p.close();
 }, 'Chrome');
 
-test('a masked verification code field does not get the password', async () => {
-  const p = await visit(url('site', '/verify'));
+for (const page of ['/verify', '/justcode']) test(`a masked verification code field does not get the password: ${page.slice(1)}`, async () => {
+  const p = await visit(url('site', page));
   const popup = await toolbarPopup(p);
   await button(popup, 'Fill');
   await sleep(500);
   assert.equal(await value(p, '#pw'), '');
   await popup.close(); await p.close();
 }, 'Chrome');
+
+test('a shown current password without any name: no fill into the new one, and it is no username', async () => {
+  const p = await visit(url('site', '/barenew'));
+  await p.click('input'); await p.type('pw-ben');
+  await p.press('Escape');
+  await p.click('#show');
+  const popup = await toolbarPopup(p);
+  await button(popup, 'Fill');
+  await sleep(500);
+  assert.deepEqual([await value(p, 'input'), await value(p, '#pw'), await value(p, '#again')], ['pw-ben', '', '']);
+  await popup.close();
+  await p.front();
+  for (const id of ['#pw', '#again']) { await p.click(id); await p.type('pw-new'); }
+  await p.press('Escape');
+  await p.click('#go');
+  await waitAt(p, '/welcome');
+  await sleep(300);
+  assert.equal(await has(p, 'bwlite-save'), false);
+  await p.close();
+}, 'Chrome');
+
+test('a registration with a contact email saves the chosen username', async () => {
+  const p = await visit(url('step', '/register'));
+  for (const [id, v] of [['#mail', 'eve@contact.example'], ['#nick', 'evening'], ['#pw', 'pw-reg'], ['#again', 'pw-reg']]) { await p.click(id); await p.type(v); }
+  await p.press('Escape');
+  await p.click('#go');
+  await waitAt(p, '/welcome');
+  await bar(p);
+  const w = await reviewSave(p);
+  await shows(w, 'Save the login for evening?');
+  await button(w, 'Not now');
+  await gone(w);
+  await p.close();
+});
+
+test('a masked email on the password step does not replace the one typed before', async () => {
+  const p = await visit(url('step', '/step1'));
+  await p.click('#user'); await p.type('long@step.example');
+  await p.click('#go');
+  await waitAt(p, '/step2');
+  await p.eval(() => { location.href = '/starred'; });
+  await waitAt(p, '/starred');
+  await p.click('#pw'); await p.type('pw-star');
+  await p.press('Escape');
+  await p.click('#go');
+  await waitAt(p, '/welcome');
+  await bar(p);
+  const w = await reviewSave(p);
+  await shows(w, 'Save the login for long@step.example?');
+  await button(w, 'Not now');
+  await gone(w);
+  await p.close();
+});
 
 test('a page that submits as soon as it is filled gets no offer', async () => {
   const p = await visit(url('multi', '/autosubmit'));
