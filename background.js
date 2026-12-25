@@ -171,6 +171,9 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
   const lower = username.toLowerCase();
   const same = username ? logins.filter((i) => i.username.toLowerCase() === lower) : logins.length === 1 ? logins : [];
   if (logins.some((i) => i.password === password && (!username || i.username.toLowerCase() === lower)) || (!username && !same.length && logins.length)) {
+    // e.g. the right password after a wrong one that is still being offered
+    await forgetOffer(tabId);
+    chrome.tabs.sendMessage(tabId, { bwliteBar: false }, { frameId: 0 }).catch(() => {});
     return session.remove(key);
   }
   const offer = same.length ? { kind: 'update', a: same[0].a, id: same[0].id, username: same[0].username } : { kind: 'add', username };

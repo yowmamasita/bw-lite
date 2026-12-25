@@ -16,7 +16,8 @@ if (!globalThis.bwliteFill) {
   // for something else (the code of the next step), which changes more than its type.
   const passwords = new WeakMap();
   const identity = (i) => [i.name, i.id, i.autocomplete, i.inputMode, i.maxLength, i.placeholder].join('\n');
-  const isPassword = (i) => i.type === 'password' || (i.type === 'text' && passwords.get(i) === identity(i));
+  const isCode = (i) => /one-time-code/i.test(i.getAttribute('autocomplete')); // some sites mask it like a password (Firefox's property hides that)
+  const isPassword = (i) => !isCode(i) && (i.type === 'password' || (i.type === 'text' && passwords.get(i) === identity(i)));
   const loginFields = (loose) => {
     const root = document.activeElement?.closest('form') || document;
     const all = [...root.querySelectorAll('input')].filter(visible);
@@ -113,7 +114,7 @@ if (!globalThis.bwliteFill) {
   document.addEventListener('click', (e) => e.isTrusted && e.target.closest?.('button, input[type=submit], [role=button]') && capture(), true);
 
   // --- the save bar, top frame only
-  let bar;
+  let bar, barKey;
   const removeBar = () => { bar?.remove(); bar = null; };
   const drop = (key) => { removeBar(); chrome.runtime.sendMessage({ bwliteSaveDrop: key }).catch(() => {}); }; // and forget the password
   const button = (root, text, onclick) => {
@@ -125,6 +126,7 @@ if (!globalThis.bwliteFill) {
   };
   const showSave = (key) => {
     removeBar();
+    barKey = key;
     bar = document.createElement('bwlite-save');
     bar.style.cssText = 'all: initial; position: fixed; top: 12px; right: 12px; z-index: 2147483647;';
     const root = bar.attachShadow({ mode: 'closed' });
@@ -153,7 +155,9 @@ if (!globalThis.bwliteFill) {
     const shownBar = bar;
     setTimeout(() => bar === shownBar && drop(key), 60e3); // the offer expires then
   };
+  addEventListener('pagehide', () => bar && drop(barKey)); // the bar goes with the page
   chrome.runtime.onMessage.addListener((m) => {
+    if (m?.bwliteBar === false) return removeBar(); // a later login made it pointless
     if (typeof m?.bwliteBar !== 'string' || !/^[0-9a-f-]{20,100}$/.test(m.bwliteBar) || window !== top) return;
     showSave(m.bwliteBar);
   });

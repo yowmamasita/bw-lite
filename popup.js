@@ -244,6 +244,7 @@ async function setList(a, items, persist = true) {
   if (acct(a.id) !== a || !keys[a.id]) return;
   if (!validList(items)) throw new Error('Vault cache is invalid');
   lists[a.id] = items;
+  merge();
   const list = JSON.stringify(items);
   await Promise.all([
     session.set({ [`${a.id}:list`]: list }),
@@ -303,25 +304,23 @@ const failures = (todo, res) =>
 
 // Sync button / Ctrl+S, refreshStale() on open, and an account with no local data yet. Unchanged items aren't decrypted again.
 // The download runs outside the state lock so background.js (autofill, badge) isn't blocked while it waits on the network.
-// `<account>:writes` changes with every server answer applied in any window (a sync, save or delete). One that was asked for
-// before the last change may be older than it and would undo it here, so then the vault is downloaded again instead.
-const marker = (a) => accountTask(a, async () => {
+// `<account>:writes` changes with every server answer applied in any window (a sync, save or delete). A sync that was asked
+// for before the last change may be older than it and would undo it here, so then the vault is downloaded again instead.
+const marker = async (a) => { // call it in an accountTask
   const name = `${a.id}:writes`, { [name]: now } = await session.get(name);
   return now || mark(a); // locking clears it, so a missing one must not look unchanged
-});
-const mark = async (a) => { const id = newId(); await session.set({ [`${a.id}:writes`]: id }); return id; };
-// In an accountTask: is `before` still the marker? Moves it on either way.
-const inOrder = async (a, before) => {
-  const name = `${a.id}:writes`, { [name]: now } = await session.get(name);
-  await mark(a);
-  return now === before;
 };
+const mark = async (a) => { const id = newId(); await session.set({ [`${a.id}:writes`]: id }); return id; };
 const syncAccount = async (a) => {
   if (acct(a.id) !== a || !keys[a.id]) return;
-  const before = await marker(a);
+  const before = await accountTask(a, () => marker(a));
   if (!before) return; // locked or removed
   const sync = await bw.api(sess(a), '/sync');
-  const res = await accountTask(a, async () => (await inOrder(a, before) ? syncAccountNow(a, sync) : 'again'));
+  const res = await accountTask(a, async () => {
+    if (await marker(a) !== before) return 'again';
+    await mark(a);
+    return syncAccountNow(a, sync);
+  });
   return res === 'again' ? syncAccount(a) : res;
 };
 async function syncAccountNow(a, sync) {
@@ -349,19 +348,32 @@ async function syncAccountNow(a, sync) {
 // client (a new TOTP secret, a changed password) shows up without pressing sync.
 const refreshStale = () => syncAccounts(unlocked().filter((a) => Date.now() - (a.lastSync || 0) > 5 * 60e3));
 const syncAll = () => syncAccounts(unlocked());
+let syncing = false; // the sync button was clicked and isn't done
 let notice = ''; // a sync problem the list has yet to show
 async function syncAccounts(todo) {
   if (!todo.length) return;
   const res = await Promise.allSettled(todo.map(syncAccount));
+  const shown = refreshView(), problems = failures(todo, res);
+  if (!shown) notice = problems; // an edit form or another view is open; the list shows it when it returns
+  else if (problems) status(problems);
+}
+
+// Redraws the login or passkey list with new data. False if something else is open: it is left alone.
+function refreshView() {
   merge();
   const q = document.getElementById('search');
-  if (!q) return void (notice = failures(todo, res)); // an edit form or another view is open; the list shows the rest when it returns
-  const focused = document.activeElement === q, at = q.selectionStart;
-  vaultView();
-  const fresh = document.getElementById('search');
-  if (focused) (fresh.focus(), fresh.setSelectionRange?.(at, at));
-  const problems = failures(todo, res);
-  if (problems) status(problems);
+  if (q) {
+    const focused = document.activeElement === q, at = q.selectionStart;
+    vaultView();
+    const fresh = document.getElementById('search');
+    if (focused) (fresh.focus(), fresh.setSelectionRange?.(at, at));
+    return true;
+  }
+  if (!pk || pkBusy || !document.getElementById('passkeys')) return false;
+  const target = document.getElementById('target')?.value;
+  passkeyView();
+  if (target) document.getElementById('target').value = target;
+  return true;
 }
 
 function loginView() {
@@ -567,12 +579,15 @@ function repromptView(i, next) {
   pw.focus();
 }
 
-// Applies a saved cipher from the server's reply locally, no full sync needed.
-async function storeCipher(a, raw) {
+// Applies a saved cipher from the server's reply locally, no full sync needed. Another window may have got further
+// meanwhile: an edited login that is gone was deleted there, and a newer revision stays.
+async function storeCipher(a, raw, edited) {
   if (acct(a.id) !== a || !keys[a.id] || !raw?.id) return;
   const p = `${a.id}:`;
   const stored = await local.get(`${p}ids`);
   const ids = Array.isArray(stored[`${p}ids`]) ? stored[`${p}ids`] : [];
+  const { [`${p}c:${raw.id}`]: now } = await local.get(`${p}c:${raw.id}`);
+  if ((edited && !ids.includes(raw.id)) || Date.parse(now?.revisionDate) > Date.parse(raw.revisionDate)) return;
   await local.set({ [`${p}c:${raw.id}`]: raw, [`${p}ids`]: ids.includes(raw.id) ? ids : [...ids, raw.id] });
   const base = await latestList(a);
   await setList(a, [...base.filter((i) => i.id !== raw.id), strip(await fullItem(a, raw))].sort(byName));
@@ -605,9 +620,7 @@ async function saveItem(a, item, value, authorize = async () => true) {
   // raw cipher here would turn a concurrent edit into an overwrite instead
   // of letting the server's lastKnownRevisionDate reject it.
   if (!await authorize()) return saved;
-  const before = await marker(a);
-  if (!before) return saved;
-  let raw, ordered;
+  let raw;
   try {
     raw = await bw.saveCipher(sess(a), keys[a.id], item, value); // outside the lock, like syncAccount
   } catch (e) {
@@ -615,15 +628,14 @@ async function saveItem(a, item, value, authorize = async () => true) {
     throw e;
   }
   await accountTask(a, async () => {
-    ordered = await inOrder(a, before);
+    await mark(a);
     if (!await authorize()) return;
     const sessionKey = await session.get(`${a.id}:key`);
     if (acct(a.id) === a && keys[a.id] && sessionKey[`${a.id}:key`] === bw.b64(keys[a.id])) {
-      if (ordered) await storeCipher(a, raw);
+      await storeCipher(a, raw, !!item);
       saved = true;
     }
   });
-  if (saved && !ordered) await syncAccount(a).then(merge, () => {}); // e.g. deleted in another window meanwhile; the save itself worked
   return saved;
 }
 
@@ -653,7 +665,7 @@ async function fill(item, confirmed) {
     return keys[item.a] === key && current[`${item.a}:key`] === bw.b64(key) && JSON.stringify(now) === JSON.stringify(item);
   };
   const ok = await fillTab(tab.id, item, equiv.get(item.a), code, guard).catch((e) => status(e.message));
-  if (!ok) return ok === false && status('No login form for this login on the page');
+  if (!ok) return ok === false && status(await guard() ? 'No login form for this login on the page' : 'This login was changed or locked meanwhile; try again');
   if (!await guard()) return status('Vault locked before filling finished');
   await markUsed(item); // before the clipboard, which can throw and leave the fill unrecorded
   if (code) await navigator.clipboard.writeText(code);
@@ -729,9 +741,16 @@ function vaultView() {
   const last = Math.min(...unlocked().map((a) => a.lastSync || 0));
   const ago = last ? Math.round((Date.now() - last) / 60e3) : null;
   const syncBtn = h('button', {
-    id: 'sync', className: 'quiet', title: `Sync now (Ctrl+S)${ago == null ? '' : ` · last synced ${ago < 1 ? 'just now' : ago < 120 ? `${ago} min ago` : `${Math.round(ago / 60)} h ago`}`}`,
-    onclick: () => ((syncBtn.textContent = 'syncing…'), run(syncBtn, document.getElementById('status'), syncAll).finally(() => (syncBtn.textContent = 'sync'))),
-  }, 'sync');
+    id: 'sync', className: 'quiet', disabled: syncing, title: `Sync now (Ctrl+S)${ago == null ? '' : ` · last synced ${ago < 1 ? 'just now' : ago < 120 ? `${ago} min ago` : `${Math.round(ago / 60)} h ago`}`}`,
+    onclick: async () => {
+      syncing = true;
+      syncBtn.textContent = 'syncing…';
+      await run(syncBtn, document.getElementById('status'), syncAll);
+      syncing = false;
+      const b = document.getElementById('sync'); // the list may have been drawn again since
+      if (b) (b.textContent = 'sync', b.disabled = false);
+    },
+  }, syncing ? 'syncing…' : 'sync');
   const neverLock = h('input', {
     type: 'checkbox', checked: !!st.neverLock,
     onchange: async () => {
@@ -817,7 +836,7 @@ function editView(item) {
 
 const CANCEL = { error: { name: 'NotAllowedError', message: 'Cancelled' } };
 const TIMEOUT = { error: { name: 'NotAllowedError', message: 'Timed out' } };
-let pkTimer;
+let pkTimer, pkBusy = false;
 
 function closeSave() {
   const active = !!sv;
@@ -837,6 +856,13 @@ chrome.storage.onChanged.addListener((changes, area) => {
   const has = (key) => Object.prototype.hasOwnProperty.call(changes, key);
   if (mode === 'save' && has(`save:${modeKey}`) && changes[`save:${modeKey}`].newValue === undefined) return closeSave();
   if (mode === 'pk' && has(`pk:${modeKey}`) && changes[`pk:${modeKey}`].newValue === undefined) return answer(CANCEL);
+  let other = false; // another window changed a list
+  for (const [k, v] of Object.entries(changes)) {
+    const id = k.endsWith(':list') && k.slice(0, -5);
+    if (!id || !keys[id] || !lists[id] || !v.newValue || v.newValue === JSON.stringify(lists[id])) continue;
+    try { const list = JSON.parse(v.newValue); if (validList(list)) (lists[id] = list, other = true); } catch {}
+  }
+  if (other) refreshView();
   const removed = [...new Set(Object.entries(changes).filter(([k, v]) => /:key$/.test(k) && v.newValue === undefined)
     .map(([k]) => k.slice(0, k.lastIndexOf(':'))))];
   if (!removed.length) return;
@@ -892,7 +918,8 @@ function passkeyView() {
     const b = h('button', { type: 'button', className: primary ? 'primary' : '', onclick: () => {
       const all = [...app.querySelectorAll('button')];
       for (const x of all) x.disabled = true;
-      return run(b, err, fn).finally(() => { for (const x of all) x.disabled = false; });
+      pkBusy = true;
+      return run(b, err, fn).finally(() => { pkBusy = false; for (const x of all) x.disabled = false; });
     } }, text);
     return b;
   };
@@ -912,7 +939,7 @@ function passkeyView() {
   const show = (heading, text, rows, extra = '') =>
     (app.replaceChildren(title(heading), h('p', { className: 'muted' }, text, ' ',
       locked().length && h('button', { className: 'link', onclick: unlockView }, `${locked().length} locked`)),
-    h('div', { className: 'list' }, rows), extra, others, err), fitWindow());
+    h('div', { id: 'passkeys', className: 'list' }, rows), extra, others, err), fitWindow());
 
   if (kind === 'get') {
     const allow = ids(o.allowCredentials);
@@ -948,7 +975,7 @@ function passkeyView() {
   const rows = vault.filter((i) => bw.matches(i, pageUrl, equiv.get(i.a)) && !i.passkeys).map((i) =>
     pkRow(i.username || '(no username)', `${i.name}${multi ? ` · ${acct(i.a)?.label}` : ''}`,
       action('Save here', false, async () => save(acct(i.a), await loadItem(i)))));
-  const target = multi && h('select', {}, unlocked().map((a) => h('option', { value: a.id }, a.label)));
+  const target = multi && h('select', { id: 'target' }, unlocked().map((a) => h('option', { value: a.id }, a.label)));
   const create = h('div', { className: 'inline' }, target,
     action('Save as new login', true, () => save(target ? acct(target.value) : unlocked()[0])));
   show('Save passkey', `Save a passkey for ${o.user.name || 'this account'} on ${rpId}${rows.length ? ', in a new login or an existing one:' : '?'}`, rows, create);

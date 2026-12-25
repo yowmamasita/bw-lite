@@ -429,6 +429,7 @@ assert.ok(sentTabs.length > before, 'the current-origin login can create a save 
   await submit('https://two.example/login');
   assert.equal(bars(), 1, 'moved on already');
   chrome.tabs.get = get;
+  sentTabs.splice(sentTabs.findIndex(([id]) => id === 8), 1);
 }
 const offerKey = sentTabs.at(-1)[1].bwliteBar;
 assert.equal((await sessionStore.get(`save:${offerKey}`))[`save:${offerKey}`].username, 'bob', 'a previous origin username must not leak into the offer');
@@ -774,7 +775,7 @@ const inpageSource = await readFile('./inpage.js', 'utf8');
   // throw in capture(): loginFields gave user = false and `false?.value.trim()` failed
   const on = {}, sent = [];
   class El { closest() { return null; } }
-  class HTMLInput extends El { getBoundingClientRect() { return { width: 100, right: 100, bottom: 10 }; } }
+  class HTMLInput extends El { getAttribute() { return null; } getBoundingClientRect() { return { width: 100, right: 100, bottom: 10 }; } }
   const input = (name) => Object.assign(new HTMLInput(), { name, id: '', autocomplete: '', type: 'text', value: 'x' });
   const button = Object.assign(new El(), { closest: (s) => (s.includes('button') ? button : null) });
   for (const inputs of [[], [input('q'), input('code')]]) {

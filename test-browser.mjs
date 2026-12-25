@@ -97,6 +97,8 @@ const PAGES = {
   '/show': `<form method=post action=/welcome><input id=user name=username><input id=pw type=password name=password><button type=button id=show onclick="pw.type='text'">Show</button><button id=go>Sign in</button></form>`,
   '/reuse': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.type='text';pw.name='otp';pw.value='';this.id='verify'">Next</button>`,
   '/number': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.value='';pw.type='number';this.id='verify'">Next</button>`,
+  '/masked': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="pw.value='';pw.autocomplete='one-time-code';this.id='verify'">Next</button>`,
+  '/retry': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="history.pushState(0,'','/failed');user.value=pw.value=''">Sign in</button>`,
   '/child': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="parent.postMessage('in','*')">Sign in</button>`,
   '/embed': `<iframe id=f src="/child" width=600 height=300></iframe><script>onmessage=(e)=>e.data==='in'&&history.pushState(0,'','/home')</script>`,
   '/spa': `<div id=app><input id=user name=username><input id=pw type=password><button id=go onclick="history.pushState(0,'','/home');app.remove()">Sign in</button></div>`,
@@ -639,8 +641,8 @@ test('a password field reused for a code is not a password', async () => {
   await p.close();
 });
 
-test('a password field turned into a number field is not a password', async () => {
-  const p = await visit(url('step', '/number'));
+for (const [what, path] of [['turned into a number field', '/number'], ['that asks for a one-time code', '/masked']]) test(`a password field ${what} is not a password`, async () => {
+  const p = await visit(url('step', path));
   await submitLogin(p, 'num-user', 'pw-num');
   await p.click('#pw'); await p.type('456456');
   await p.click('#verify');
@@ -651,6 +653,23 @@ test('a password field turned into a number field is not a password', async () =
   await button(w, 'Not now');
   await gone(w);
   await p.close();
+});
+
+test('a wrong password on offer is dropped once the right one is used, or the page is left', async () => {
+  const s = await popupTab(), p = await visit(url('new', '/retry'));
+  const kept = async () => Object.keys(await storage(s, 'session')).filter((k) => /^(save|bar):/.test(k)).length;
+  await submitLogin(p, 'newbie', 'pw-wrong');
+  await bar(p);
+  await submitLogin(p, 'newbie', 'pw-newer');
+  await until('the bar to go', async () => !await has(p, 'bwlite-save'));
+  await until('the wrong password to be forgotten', async () => !await kept());
+  await submitLogin(p, 'newbie', 'pw-wrong');
+  await bar(p);
+  assert.equal(await kept(), 2);
+  await p.eval(() => { location.href = '/plain'; });
+  await waitAt(p, '/plain');
+  await until('it to be forgotten with the page', async () => !await kept());
+  await p.close(); await s.close();
 });
 
 test('a login in a frame is offered when the page around it moves on at once', async () => {
@@ -816,6 +835,19 @@ test('passkey: an aborted request closes its window and the next one opens', asy
   await button(w3, 'Cancel');
   assert.equal((await answer(p)).error, 'NotAllowedError');
   await gone(w3);
+  await p.close();
+});
+
+test('passkey: reloading the page closes its window and it can ask again', async () => {
+  const p = await visit(url('pk', '/plain'));
+  const w = await nextWindow('#pk=', () => start(p, GET));
+  await p.eval(() => { setTimeout(() => location.reload()); });
+  await gone(w);
+  await until('the page', () => p.eval(() => document.readyState === 'complete' && window.answer === undefined));
+  const w2 = await nextWindow('#pk=', () => start(p, GET));
+  await button(w2, 'Cancel');
+  assert.equal((await answer(p)).error, 'NotAllowedError');
+  await gone(w2);
   await p.close();
 });
 
@@ -1048,6 +1080,62 @@ test('sync: the older of two never wins', async () => {
   await p.close(); await q.close();
 });
 
+test('sync: two at once and a save in between all finish, and every window follows', async () => {
+  const p = await popupTab(), q = await popupTab(), r = await popupTab();
+  let release, holding = true;
+  const held = new Promise((x) => (release = x)), before = server.log.length;
+  server.delay = (path) => path === '/api/sync' && holding && held;
+  await button(p, 'sync'); await button(q, 'sync');
+  await until('both to ask', async () => server.log.length >= before + 4);
+  await r.eval(() => { const x = document.getElementById('search'); x.value = 'steam'; x.dispatchEvent(new Event('input')); });
+  await button(r, 'edit');
+  await shows(r, 'Edit login');
+  await form(r, { Username: 'gamer4b' });
+  await button(r, 'Save');
+  await shows(r, 'gamer4b');
+  await p.eval(() => { const x = document.getElementById('search'); x.value = 'steam'; x.dispatchEvent(new Event('input')); });
+  await shows(p, 'gamer4b'); // while its own sync is still waiting
+  holding = false;
+  release();
+  for (const x of [p, q]) await until('its sync to finish', () => x.eval(() => document.getElementById('sync').textContent === 'sync'));
+  server.delay = null;
+  await sleep(200);
+  const n = server.log.length;
+  assert.ok(n <= before + 13, `${n - before} requests`);
+  await sleep(200);
+  assert.equal(server.log.length, n, 'nothing keeps asking');
+  assert.ok((await cached(p)).some((i) => i.username === 'gamer4b'));
+  for (const x of [p, q, r]) await x.close();
+});
+
+test('a save counts even when the server is gone right after', async () => {
+  const p = await popupTab(), q = await popupTab();
+  let release;
+  const held = new Promise((r) => (release = r));
+  await p.eval(() => { const x = document.getElementById('search'); x.value = 'steam'; x.dispatchEvent(new Event('input')); });
+  await button(p, 'edit');
+  await shows(p, 'Edit login');
+  await form(p, { Username: 'gamer4c' });
+  server.after = () => held;
+  server.delay = async (path) => { if (path === '/api/sync') await sleep(20); };
+  const before = server.log.length;
+  const old = structuredClone(ben.ciphers);
+  await button(p, 'Save');
+  await until('the save', async () => server.log.at(-1).startsWith('PUT /api/ciphers/'));
+  const now = ben.ciphers;
+  ben.ciphers = old; // a sync that saw the vault just before the save
+  await button(q, 'sync');
+  await until('the sync', async () => server.log.length >= before + 3 && await q.eval(() => document.getElementById('sync')?.textContent === 'sync'));
+  ben.ciphers = now;
+  server.fail = (path) => path === '/api/sync' && { status: 500, body: {} };
+  server.after = null;
+  release();
+  await until('the list', () => has(p, '#search'));
+  assert.ok((await cached(p)).some((i) => i.username === 'gamer4c'));
+  Object.assign(server, { delay: null, fail: null });
+  await p.close(); await q.close();
+});
+
 test('a late answer to a save does not bring back a login deleted meanwhile', async () => {
   const p = await popupTab(), q = await popupTab();
   const open = async (page) => {
@@ -1088,6 +1176,7 @@ test('edit: URL match types stay with their URLs', async () => {
   await until('the login', async () => (await cached(p)).some((i) => i.username === 'matchy') && await p.eval(() => document.getElementById('sync')?.textContent === 'sync'));
   assert.deepEqual(await edit({ Notes: 'only this' }), [5, 3, 1]);
   assert.deepEqual(await edit({ URLs: 'https://dup.example\nhttps://dup.example\nhttps://z2.example' }), [5, 3, 1], 'an edited URL keeps its rule');
+  assert.deepEqual(await edit({ URLs: 'https://dup.example\nhttps://dup2.example\nhttps://z2.example' }), [5, 3, 1], 'also when its twin stays');
   assert.deepEqual(await edit({ URLs: 'https://first.example\nhttps://z2.example' }), [5, 1]);
   assert.deepEqual(await edit({ URLs: 'https://put.example\nhttps://first.example\nhttps://z2.example' }), [null, 5, 1], 'one put before them takes no rule from them');
   await p.close();
@@ -1277,6 +1366,33 @@ test('sync: locking and unlocking meanwhile does not let an old answer in', asyn
   await p.close(); await q.close();
 });
 
+test('passkey: a window opened on a stale vault shows what the sync brings', async () => {
+  const s = await popupTab(), p = await visit(url('hidden', '/plain'));
+  await button(s, 'lock');
+  await shows(s, 'Locked:');
+  await s.eval(async () => { const { accounts } = await chrome.storage.local.get('accounts'); await chrome.storage.local.set({ accounts: accounts.map((a) => ({ ...a, lastSync: 1 })) }); });
+  const { passkey } = await bw.passkeyCreate({ challenge: 'YQ', rp: { id: 'hidden.example', name: 'H' }, user: { id: 'dQ', name: 'late', displayName: 'Late' }, pubKeyCredParams: [{ type: 'public-key', alg: -7 }] }, new URL(url('hidden')).origin, 'hidden.example');
+  const id = await addCipher(ben, { name: 'Late', username: 'late', uris: ['https://hidden.example'] });
+  ben.ciphers.get(id).login.fido2Credentials = [{ ...Object.fromEntries(await Promise.all(Object.entries(passkey).filter(([k]) => k !== 'creationDate').map(async ([k, v]) => [k, v ? await bw.encrypt(v, ben.key) : null]))), creationDate: passkey.creationDate }];
+  let release;
+  const held = new Promise((r) => (release = r));
+  server.delay = (path) => path === '/api/sync' && held;
+  const w = await nextWindow('#pk=', () => start(p, GET));
+  await form(w, { 'Master password': 'master one' });
+  await button(w, 'Unlock');
+  await shows(w, 'No passkey for hidden.example');
+  release();
+  await shows(w, 'Passkeys for hidden.example');
+  server.delay = null;
+  await button(w, 'Use');
+  assert.ok((await answer(p)).real);
+  await gone(w);
+  await p.close();
+  await reload(s);
+  if (/\d locked/.test(await text(s))) { await button(s, '1 locked'); await form(s, { 'Master password': 'master two' }); await button(s, 'Unlock'); await until('both open', async () => !/\d locked/.test(await text(s)) && await has(s, '#search')); }
+  await s.close();
+});
+
 test('passkey: locking while the window starts cancels the request', async () => {
   const s = await popupTab(), p = await visit(url('pk', '/plain'));
   await s.eval(() => chrome.storage.onChanged.addListener((c) => {
@@ -1380,8 +1496,7 @@ test('passkey: two windows for one login do not replace each other\'s passkey', 
   const here = async (w) => button(w, 'Save here', await w.eval(() => [...document.querySelectorAll('.row')].findIndex((x) => x.textContent.includes('twice'))));
   await here(w1);
   const first = await answer(p);
-  await here(w2);
-  await shows(w2, 'has a passkey by now');
+  await until('the login to go from the other window', async () => !(await text(w2)).includes('twice'));
   await button(w2, 'Cancel');
   await answer(q);
   const kept = (await decrypted(ben)).find((i) => i.username === 'twice').passkeys[0];

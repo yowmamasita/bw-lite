@@ -212,14 +212,16 @@ export async function saveCipher(s, userKey, item, v) {
   c.notes = await e(v.notes);
   Object.assign(c.login, { username: await e(v.username), password: await e(v.password), totp: await e(v.totp) });
   const old = item?.uris || [];
+  // Which old URL each one was, for its match type (a URL can be listed twice): the same one in the same place, else the same
+  // one elsewhere, else it is an edit of the one in its place, if that one is not still listed.
+  const from = v.uris.map((u, n) => (old[n] === u ? n : -1));
+  v.uris.forEach((u, n) => { if (from[n] < 0) from[n] = old.findIndex((o, i) => o === u && !from.includes(i)); });
+  v.uris.forEach((u, n) => { if (from[n] < 0 && n < old.length && !from.includes(n)) from[n] = n; });
   c.login.uris = await Promise.all(v.uris.map(async (u, n) => {
-    // Which old URL this was, for its match type: the same one in the same place (a URL can be listed twice), else the same
-    // one elsewhere, else it is an edit of the one in its place, unless that one is still listed.
-    const i = old[n] === u ? n : old.includes(u) ? old.indexOf(u) : v.uris.includes(old[n]) ? -1 : n;
     return {
       uri: await encrypt(u, key),
       uriChecksum: await encrypt(b64(await sha256(u)), key), // official clients drop a URI whose checksum doesn't match
-      match: item?.raw.login?.uris?.[i]?.match ?? null,
+      match: item?.raw.login?.uris?.[from[n]]?.match ?? null,
     };
   }));
   // one passkey per login, as in the official clients: saving one replaces the old
