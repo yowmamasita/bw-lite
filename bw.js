@@ -1,8 +1,11 @@
 // Bitwarden protocol: key derivation, EncString crypto, API calls, TOTP. No chrome.* here so it runs in Node tests too.
 import { argon2id } from './argon2.js';
+import * as cose from './cose.js';
 import { PUBLIC_SUFFIX_LIST } from './vendor/public_suffix_list.js';
-const subtle = crypto.subtle, te = new TextEncoder(), td = new TextDecoder();
-const CLIENT = { 'Device-Type': '2', 'Bitwarden-Client-Name': 'browser', 'Bitwarden-Client-Version': '2025.10.0' };
+const subtle = crypto.subtle, te = new TextEncoder(), td = new TextDecoder('utf-8', { ignoreBOM: true }); // ignore: leave it where it is, it may be part of a password
+// Servers refuse V2 accounts to clients that say they are older than 2026.10.1. From 2026.11.1 on Bitwarden may send logins
+// with parts left out, which saveCipher would then save without them, so don't raise it to that before handling partialData.
+const CLIENT = { 'Device-Type': '2', 'Bitwarden-Client-Name': 'browser', 'Bitwarden-Client-Version': '2026.10.1' };
 
 export const b64 = (buf) => {
   const a = new Uint8Array(buf);
@@ -53,9 +56,12 @@ export const stretch = async (mk) => concat(await hmac(mk, concat(te.encode('enc
 
 // --- EncString (type 2: AES-256-CBC + HMAC-SHA256; type 4: RSA-OAEP-SHA1) ---
 
-// Accounts made or upgraded since late 2026 (Bitwarden, Vaultwarden 1.38) use type 7. Servers refuse them to clients that say
-// they are older than 2026.10.1, so don't raise the version in CLIENT before this file can open and write type 7.
-export const V2 = "This account uses Bitwarden's new encryption (V2), which BW Lite can't open yet";
+// Accounts made or upgraded since late 2026 (Bitwarden, Vaultwarden 1.38) are on V2 encryption: type 7, in cose.js.
+const CHANGED = "This account's encryption key was changed in another app. Log in again with Add vault using the same server and email";
+
+// A vault key as this file keeps it: 64 bytes, or a V2 key (see cose.js).
+export const isKey = (key) => key instanceof Uint8Array && (key.length === 64 || cose.isKey(key));
+const isV2 = (key) => key.length > 64;
 
 // Imported CryptoKeys per key object: a vault decrypt reuses the same few keys thousands of times.
 const keyCache = new WeakMap();
@@ -69,8 +75,11 @@ function cryptoKeys(key) {
 
 export async function decrypt(s, key) {
   const [type, rest] = [s.slice(0, s.indexOf('.')), s.slice(s.indexOf('.') + 1)];
-  if (type === '7') throw new Error(V2);
-  if (type !== '2') throw new Error(`Unsupported EncString type ${type}`);
+  if (type === '7') {
+    if (!isV2(key)) throw new Error(CHANGED);
+    return cose.decrypt(unb64(rest), key);
+  }
+  if (type !== '2' || isV2(key)) throw new Error(`Unsupported EncString type ${type}`);
   const [iv, ct, mac] = rest.split('|').map(unb64);
   const [aes, hmacKey] = await cryptoKeys(key);
   if (!(await subtle.verify('HMAC', hmacKey, mac, concat(iv, ct)))) throw new Error('MAC mismatch');
@@ -79,6 +88,10 @@ export async function decrypt(s, key) {
 const decStr = async (s, key) => (s ? td.decode(await decrypt(s, key)) : '');
 
 export async function encrypt(data, key) {
+  if (isV2(key)) {
+    if (typeof data !== 'string') throw new Error('Only text can be encrypted with a V2 key');
+    return `7.${b64(await cose.encryptText(data, key))}`;
+  }
   if (typeof data === 'string') data = te.encode(data);
   const iv = crypto.getRandomValues(new Uint8Array(16));
   const [aes, hmacKey] = await cryptoKeys(key);
@@ -95,8 +108,8 @@ async function rsaDecrypt(s, pkcs8) {
 // --- API ----------------------------------------------------------------
 
 async function post(url, body, headers = {}) {
-  const r = await fetch(url, { method: 'POST', headers: { ...CLIENT, ...headers }, body });
-  return { ok: r.ok, status: r.status, json: await r.json().catch(() => ({})) };
+  const r = await fetch(url, { method: 'POST', headers: { ...CLIENT, ...headers }, body, signal: AbortSignal.timeout(30e3) });
+  return { ok: r.ok, status: r.status, json: await r.json().catch((e) => { if (e instanceof SyntaxError) return {}; throw e; }) }; // cut off is not the same as empty
 }
 
 // salt: only one that is really another than the email. The official apps ignore it and use the email in lower case, so one
@@ -111,7 +124,10 @@ export async function prelogin(server, email) {
   throw new Error('Could not reach the server (prelogin failed)');
 }
 
-const tokens = (j) => ({ access: j.access_token, refresh: j.refresh_token, expires: Date.now() + j.expires_in * 1000 });
+const tokens = (j) => {
+  if (typeof j.access_token !== 'string' || !(j.expires_in > 0)) throw new Error('The server did not answer as a Bitwarden server does; try again');
+  return { access: j.access_token, refresh: j.refresh_token, expires: Date.now() + j.expires_in * 1000 };
+};
 
 // code: {kind: '2fa', value, provider} or {kind: 'device', value} on the second attempt, after login threw an error with .need
 // set; {kind: 'send'} asks for a new code by email. provider: 0 authenticator app, 1 email. An emailed code was sent when that
@@ -146,15 +162,21 @@ export async function login(server, email, password, deviceId, code, remember) {
     }
     if (/new device/i.test(JSON.stringify(j))) throw Object.assign(new Error('Code emailed to you'), { need: 'device' });
     const message = j.ErrorModel?.Message || j.errorModel?.message || j.message || j.error_description || `Login failed (${r.status})`;
-    throw new Error(/^please update your app/i.test(message) ? V2 : message);
+    throw new Error(/^please update your app/i.test(message) ? 'This account needs a newer version of BW Lite' : message);
   }
   const protectedKey = j.Key || j.key;
-  return { kdf, protectedKey, userKey: await decrypt(protectedKey, await stretch(mk)), tokens: tokens(j), twoFactorToken: j.TwoFactorToken || j.twoFactorToken };
+  return { kdf, protectedKey, userKey: await openUserKey(protectedKey, mk), tokens: tokens(j), twoFactorToken: j.TwoFactorToken || j.twoFactorToken };
+}
+
+async function openUserKey(protectedKey, mk) {
+  const key = await decrypt(protectedKey, await stretch(mk));
+  if (!isKey(key)) throw new Error("This account uses an encryption BW Lite can't open");
+  return key;
 }
 
 export async function unlock(password, email, kdf, protectedKey) {
   try {
-    return await decrypt(protectedKey, await stretch(await makeMasterKey(password, email, kdf)));
+    return await openUserKey(protectedKey, await makeMasterKey(password, email, kdf));
   } catch (e) {
     if (e.message === 'MAC mismatch') throw new Error('Wrong master password');
     throw e;
@@ -169,10 +191,12 @@ export async function refresh(server, refreshToken) {
 }
 
 // s: {server, tokens, onTokens(tokens)}; refreshes the access token when it is about to expire.
+const renew = async (s, ahead = 60e3) => { if (Date.now() > s.tokens.expires - ahead) await s.onTokens?.((s.tokens = await refresh(s.server, s.tokens.refresh))); };
 export async function api(s, path, method = 'GET', body) {
-  if (Date.now() > s.tokens.expires - 60e3) await s.onTokens?.((s.tokens = await refresh(s.server, s.tokens.refresh)));
+  await renew(s);
   const r = await fetch(urls(s.server).api + path, {
     method, body: body && JSON.stringify(body),
+    signal: path.startsWith('/sync') ? undefined : AbortSignal.timeout(30e3), // a big vault may take longer
     cache: 'no-store', // nothing of it on disk, and Chrome downloads two vaults of one server at the same time
     headers: { ...CLIENT, Authorization: `Bearer ${s.tokens.access}`, ...(body && { 'Content-Type': 'application/json' }) },
   });
@@ -182,6 +206,48 @@ export async function api(s, path, method = 'GET', body) {
 }
 
 // --- vault --------------------------------------------------------------
+
+// On V2 accounts all fields of a personal login are sealed in one piece, in `data`, and the ones beside it are empty. Older ones
+// and those of organizations stay as they were. cose.openItem gives the content as Maps, with everything this file doesn't know.
+const isSealed = (c) => { try { return JSON.parse(c.data).format_version !== undefined; } catch { return false; } };
+async function openSealed(c, key) {
+  const { format_version: version, wrapped_cek: cek, envelope } = JSON.parse(c.data);
+  if (version !== 1) throw new Error('Made by a newer Bitwarden');
+  return cose.openItem(unb64(envelope), await decrypt(cek, key));
+}
+const rules = (uris) => (uris?.some((u) => u.match != null) ? uris.map((u) => u.match ?? null) : undefined); // per-URI match type, when any is set
+function fromSealed(content) {
+  const l = content.get('typeData'), text = (k) => l.get(k) || '', uris = (l.get('uris') || []).map((u) => ({ uri: u.get('uri') || '', match: u.get('match') }));
+  if (l.get('type') !== 'login') throw new Error('Not a login');
+  return { name: content.get('name') || '', notes: content.get('notes') || '', username: text('username'), password: text('password'), totp: text('totp'),
+    uris: uris.map((u) => u.uri), m: rules(uris),
+    passkeys: l.get('fido2Credentials')?.length ? l.get('fido2Credentials').map((f) => Object.fromEntries(PASSKEY_FIELDS.map((k) => [k, String(f.get(k) ?? '')]))) : undefined };
+}
+// v into the content of a login, or into a new one.
+function toSealed(content, v, item, now) {
+  content ||= new Map([['name', ''], ['notes', null], ['typeData', new Map([['type', 'login'], ['username', null], ['password', null], ['passwordRevisionDate', null],
+    ['uris', []], ['totp', null], ['autofillOnPageLoad', null], ['httpAuthenticationEnabled', false]])]]);
+  const l = content.get('typeData'), old = l.get('uris') || [], from = sameUrls(v.uris, item?.uris || []);
+  if (item?.password && item.password !== v.password) {
+    content.set('passwordHistory', [new Map([['password', item.password], ['lastUsedDate', now]]), ...(content.get('passwordHistory') || [])].slice(0, 5));
+    l.set('passwordRevisionDate', now);
+  }
+  content.set('name', v.name).set('notes', v.notes || null);
+  l.set('username', v.username || null).set('password', v.password || null).set('totp', v.totp || null)
+    .set('uris', v.uris.map((uri, n) => new Map([['uri', uri], ['match', old[from[n]]?.get('match') ?? null]])));
+  if (v.passkey) l.set('fido2Credentials', [new Map([...PASSKEY_FIELDS.map((k) => [k, k === 'counter' ? Number(v.passkey[k]) || 0
+    : k === 'discoverable' ? v.passkey[k] === 'true' : v.passkey[k] || null]), ['creationDate', v.passkey.creationDate]])]);
+  return content;
+}
+// Which old URL each one was, for its match type (a URL can be listed twice): the same one in the same place, else the same
+// one elsewhere (a copy takes its rule too), else it is an edit of the one in its place, if that one is not still listed.
+function sameUrls(uris, old) {
+  const from = uris.map((u, n) => (old[n] === u ? n : -1));
+  uris.forEach((u, n) => { if (from[n] < 0) from[n] = old.findIndex((o, i) => o === u && !from.includes(i)); });
+  uris.forEach((u, n) => { if (from[n] < 0) from[n] = old.indexOf(u); });
+  uris.forEach((u, n) => { if (from[n] < 0 && n < old.length && !from.includes(n)) from[n] = n; });
+  return from;
+}
 
 // ponytail: logins only; secure notes, cards and identities are skipped.
 const collator = new Intl.Collator();
@@ -200,14 +266,15 @@ export async function decryptVault(sync, userKey, prev) {
     if (open && old?.rev === c.revisionDate && old.viewPassword === viewPassword && old.edit === edit) return old; // a permission change leaves revisionDate alone
     try {
       const key = c.key ? await decrypt(c.key, orgKeys[c.organizationId] || userKey) : orgKeys[c.organizationId] || userKey;
+      const common = { id: c.id, rev: c.revisionDate, raw: c, key, reprompt: c.reprompt === 1 || undefined, viewPassword, edit };
+      if (isSealed(c)) return { ...common, ...fromSealed(await openSealed(c, key)) };
+      if (!c.name && !c.login) throw new Error('Unknown kind of item'); // opened as an empty one, it could be saved as that
       const l = c.login || {};
       const [name, notes, username, password, totp, ...uris] = await Promise.all(
         [c.name, c.notes, l.username, l.password, l.totp, ...(l.uris || []).map((u) => u.uri)].map((x) => decStr(x, key)));
       const passkeys = l.fido2Credentials?.length ? await Promise.all(l.fido2Credentials.map(async (f) =>
         Object.fromEntries(await Promise.all(PASSKEY_FIELDS.map(async (k) => [k, await decStr(f[k], key)]))))) : undefined;
-      const m = l.uris?.some((u) => u.match != null) ? l.uris.map((u) => u.match) : undefined; // per-URI match type, when any is set
-      return { id: c.id, rev: c.revisionDate, raw: c, key, name, notes, username, password, totp, uris, m, passkeys,
-        reprompt: c.reprompt === 1 || undefined, viewPassword, edit };
+      return { ...common, name, notes, username, password, totp, uris, m: rules(l.uris), passkeys };
     } catch (e) {
       console.warn('Skipping undecryptable item', c.id, e);
     }
@@ -217,17 +284,61 @@ export async function decryptVault(sync, userKey, prev) {
 
 // item: a decryptVault() entry to edit, or null to create. Starts from the synced (still encrypted) cipher so
 // fields this client doesn't show (custom fields, passkeys, attachments, history) are sent back untouched.
-export async function saveCipher(s, userKey, item, v) {
+// beforeWrite runs when all checks are done, right before the request that saves; it can still stop it by throwing.
+export async function saveCipher(s, userKey, item, v, beforeWrite = () => {}) {
   if (item?.raw?.edit === false) throw new Error('This login is read-only');
   if (item && (!item.raw || typeof item.raw !== 'object' || !item.id)) throw new Error('Login data is incomplete; sync and try again');
   if (!v || !Array.isArray(v.uris)) throw new Error('Login URLs are invalid');
-  // Upgraded to V2 in another app while logged in here: the server would take what the old key encrypts, and no app could open it.
-  if ((await api(s, '/accounts/profile')).privateKey?.startsWith('7.')) throw new Error(V2);
-  const key = item?.key || userKey;
+  // The account may have a new key by now (upgraded to V2 or changed in another app): the server would take what the old one
+  // encrypts, and no app could open it. The key that opens the account's private key is the right one.
+  const v2 = isV2(userKey), { privateKey } = await api(s, '/accounts/profile');
+  if (privateKey === undefined) throw new Error('The server did not answer as a Bitwarden server does. Nothing was saved; try again'); // null: an account without one
+  if (privateKey) await decrypt(privateKey, userKey).catch(() => { throw new Error(CHANGED); });
+  // A form opened before the account got a new key: what it holds is under the old one, which no app could open any more.
+  if (item?.key && !item.raw.organizationId) {
+    const own = item.raw.key ? await decrypt(item.raw.key, userKey).catch(() => null) : userKey;
+    if (!own || b64(own) !== b64(item.key)) throw new Error('This login was opened with an older vault key; sync and try again');
+  }
+  const sealed = item ? isSealed(item.raw) : v2; // one that isn't stays that way; the other apps read both
+  const key = item?.key || (sealed ? crypto.getRandomValues(new Uint8Array(64)) : userKey);
   const e = (x) => (x ? encrypt(x, key) : null);
   const c = item ? structuredClone(item.raw) : { type: 1, organizationId: null, folderId: null, favorite: false, reprompt: 0, login: {} };
-  c.login ||= {};
   const now = new Date().toISOString();
+  if (c.attachments) c.attachments2 = Object.fromEntries(c.attachments.map((a) => [a.id, { fileName: a.fileName, key: a.key }]));
+  delete c.attachments;
+  c.encryptedFor = JSON.parse(atob(s.tokens.access.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).sub; // user id from the JWT
+  if (v2 && !c.organizationId) c.encryptedByKeyId = cose.keyId(userKey); // a server with another key by now refuses it
+  if (item) c.lastKnownRevisionDate = c.revisionDate;
+  const write = () => (item ? api(s, `/ciphers/${item.id}`, 'PUT', c) : api(s, '/ciphers', 'POST', c)).then((saved) => {
+    if (!saved?.id || typeof saved.revisionDate !== 'string') throw new Error('not a login'); // a proxy's page, or nothing at all
+    return saved;
+  }).catch((e) => {
+    if (/failed \(4\d\d\)/.test(e.message)) throw e; // refused
+    throw new Error(`No proper answer from the server, the login may have been saved. Sync and look before trying again (${e.message})`); // a new one would be there twice
+  });
+  const send = async () => {
+    await renew(s, 120e3); // well before write() would, so that nothing comes between the two
+    await beforeWrite();
+    const saved = await write();
+    // V2 servers compare encryptedByKeyId. For V1 only looking again shows a key that changed between the check above and the save.
+    if (!v2 && privateKey && !c.organizationId) {
+      let timer;
+      const now = await Promise.race([api(s, '/accounts/profile').then((p) => p.privateKey, () => null), new Promise((r) => { timer = setTimeout(r, 20e3); })]); // a site waits a minute or more for its passkey
+      clearTimeout(timer);
+      // the site must not get a passkey that may be impossible to open later
+      if (!now) throw new Error(v.passkey ? 'The site was not given this passkey, because the server did not answer the check after saving it. Try again with Save as new login; the one saved now will not work'
+        : 'Saved, but the server did not answer the check after it. Sync and look at the login instead of saving again');
+      if (now && !await decrypt(now, userKey).catch(() => null)) throw new Error('The encryption key of this account changed during the save, so other apps cannot open this login. Keep what you entered, log in again with Add vault and save it once more');
+    }
+    return saved;
+  };
+  if (sealed) {
+    const { envelope, key: cek } = await cose.sealItem(toSealed(item && await openSealed(item.raw, key), v, item, now));
+    if (!item) c.key = `7.${b64(await cose.wrapKey(key, userKey))}`, c.login = null;
+    c.data = JSON.stringify({ format_version: 1, wrapped_cek: await encrypt(cek, key), envelope: b64(envelope) });
+    return send();
+  }
+  c.login ||= {};
   if (item?.password && item.password !== v.password) {
     c.passwordHistory = [{ password: c.login.password, lastUsedDate: now }, ...(c.passwordHistory || [])].slice(0, 5);
     c.login.passwordRevisionDate = now;
@@ -235,13 +346,7 @@ export async function saveCipher(s, userKey, item, v) {
   c.name = await e(v.name);
   c.notes = await e(v.notes);
   Object.assign(c.login, { username: await e(v.username), password: await e(v.password), totp: await e(v.totp) });
-  const old = item?.uris || [];
-  // Which old URL each one was, for its match type (a URL can be listed twice): the same one in the same place, else the same
-  // one elsewhere (a copy takes its rule too), else it is an edit of the one in its place, if that one is not still listed.
-  const from = v.uris.map((u, n) => (old[n] === u ? n : -1));
-  v.uris.forEach((u, n) => { if (from[n] < 0) from[n] = old.findIndex((o, i) => o === u && !from.includes(i)); });
-  v.uris.forEach((u, n) => { if (from[n] < 0) from[n] = old.indexOf(u); });
-  v.uris.forEach((u, n) => { if (from[n] < 0 && n < old.length && !from.includes(n)) from[n] = n; });
+  const from = sameUrls(v.uris, item?.uris || []);
   c.login.uris = await Promise.all(v.uris.map(async (u, n) => {
     return {
       uri: await encrypt(u, key),
@@ -254,12 +359,7 @@ export async function saveCipher(s, userKey, item, v) {
     ...Object.fromEntries(await Promise.all(PASSKEY_FIELDS.map(async (k) => [k, await e(v.passkey[k])]))), creationDate: v.passkey.creationDate }];
   delete c.data; // the same fields once more, as Bitwarden sent them: it would store these instead of the edited ones
   delete c.login.uri; // legacy single-URI field; the server would append it to uris
-  if (c.attachments) c.attachments2 = Object.fromEntries(c.attachments.map((a) => [a.id, { fileName: a.fileName, key: a.key }]));
-  delete c.attachments;
-  c.encryptedFor = JSON.parse(atob(s.tokens.access.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).sub; // user id from the JWT
-  if (!item) return api(s, '/ciphers', 'POST', c);
-  c.lastKnownRevisionDate = c.revisionDate;
-  return api(s, `/ciphers/${item.id}`, 'PUT', c);
+  return send();
 }
 
 // Moves an item to the trash, as the official clients' Delete does (restorable there for 30 days).

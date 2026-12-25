@@ -1,6 +1,6 @@
 import * as bw from './bw.js';
 import { fillTab } from './autofill.js';
-import { withStateLock, mutateAccounts } from './coord.js';
+import { withLock, withStateLock, mutateAccounts } from './coord.js';
 
 const app = document.getElementById('app');
 const local = chrome.storage.local, session = chrome.storage.session; // session = memory only, gone when the browser quits
@@ -9,7 +9,7 @@ const collator = new Intl.Collator();
 
 // accounts: ordered list (the order is the autofill priority) of
 //   { id, server, email, label, kdf, protectedKey, tokens, lastSync, persistKey? }
-// Per account in local storage: `${id}:index4` (encrypted list; entries carry passkeys, match types, note flag), `${id}:ids`,
+// Per account in local storage: `${id}:index5` (encrypted list; entries carry passkeys, match types, note flag), `${id}:ids`,
 // `${id}:profile`, `${id}:eq` (equivalent domain groups), `${id}:c:${cipherId}` (raw).
 // Per account in session storage: `${id}:key` and `${id}:list` (decrypted list, so an open is a read + JSON.parse).
 let st, accounts = [], keys = Object.create(null), lists = Object.create(null), vault = [], equiv = new Map(), tab, host, pageUrl, query = '', wide = false;
@@ -19,6 +19,8 @@ const [mode, modeKey] = location.hash.slice(1).split('=');
 let pk, sv;
 let saveCancelled = false;
 let saveTimer;
+let saveSent = false; // the save went out: its window stays until there is an answer to read
+let saveDropped = false; // the offer was withdrawn after that (a newer password was sent): not to be saved again
 
 function h(tag, props = {}, ...kids) {
   const el = document.createElement(tag);
@@ -40,7 +42,7 @@ const validList = (items) => Array.isArray(items) && items.every((i) => i && typ
 const keyBytes = (encoded) => {
   try {
     const key = typeof encoded === 'string' ? bw.unb64(encoded) : null;
-    return key?.length === 64 ? key : null;
+    return bw.isKey(key) ? key : null;
   } catch { return null; }
 };
 const validAccount = (a) => {
@@ -165,6 +167,7 @@ async function start() {
     // be active now, and never allow a web page to frame this view.
     if (!Number.isInteger(sv.tabId) || window !== top) return closeSave();
     tab = { id: sv.tabId, url: sv.origin };
+    saveTimer = setTimeout(closeSave, sv.expires - Date.now());
   } else if (window !== top) return; // a web page framing the full popup gets nothing
   pageUrl = /^https?:\/\//i.test(tab?.url) ? tab.url : null;
   host = pageUrl && new URL(pageUrl).hostname;
@@ -199,7 +202,9 @@ async function start() {
   const waiting = !mode && Date.now() - s.login?.at < CODE_LASTS && s.login;
   if (!accounts.length) return loginView(waiting);
   if (!unlocked().length) return waiting ? loginView(waiting) : unlockView();
-  const problems = await loadVaults(await session.get(null)); // not s: another window may have synced since
+  const loading = loadVaults(await session.get(null)); // not s: another window may have synced since
+  // an offer can be shown without the lists, so a server that doesn't answer must not keep its window empty
+  const problems = await (mode === 'save' ? Promise.race([loading, new Promise((r) => setTimeout(r, 3000))]) : loading);
   if (waiting) return loginView(waiting);
   vaultView();
   if (problems) status(problems);
@@ -223,11 +228,13 @@ async function migrate() {
 }
 
 // "Never lock" (like Bitwarden's Never timeout) also keeps the key in local storage so it survives a browser restart.
-async function setKey(a, key) {
+// from: the protected key it was unlocked from.
+async function setKey(a, key, from) {
   await withStateLock(async () => {
     const latest = normalizedAccounts((await local.get('accounts')).accounts);
     if (!latest.some((x) => x.id === a.id)) return;
     adoptAccounts(latest);
+    if (from && acct(a.id).protectedKey !== from) throw new Error('Logged in again in another window meanwhile; try once more');
     const current = acct(a.id);
     const k = bw.b64(key);
     const { neverLock } = await local.get('neverLock');
@@ -241,6 +248,12 @@ async function setKey(a, key) {
     keys[a.id] = key;
     await local.set({ accounts: next });
     adoptAccounts(next);
+    const had = (await session.get(`${a.id}:key`))[`${a.id}:key`];
+    if (had && had !== k) { // logged in again after a change of keys elsewhere: the old list must not pass for the new key's
+      delete lists[a.id];
+      await session.remove(`${a.id}:list`);
+      await local.remove([`${a.id}:index5`, `${a.id}:profile`]);
+    }
     await session.set({ [`${current.id}:key`]: k });
   });
 }
@@ -253,7 +266,7 @@ async function setList(a, items, persist = true) {
   const list = JSON.stringify(items);
   await Promise.all([
     session.set({ [`${a.id}:list`]: list }),
-    persist && local.set({ [`${a.id}:index4`]: await bw.encrypt(list, keys[a.id]) }),
+    persist && local.set({ [`${a.id}:index5`]: await bw.encrypt(list, keys[a.id]) }),
   ]);
 }
 
@@ -283,9 +296,9 @@ async function loadAccount(a, s) {
   } else if (s[`${a.id}:list`]) {
     await session.remove([`${a.id}:list`, `${a.id}:key`]);
   }
-  const { [`${a.id}:index4`]: index } = await local.get(`${a.id}:index4`);
+  const { [`${a.id}:index5`]: index } = await local.get(`${a.id}:index5`);
   if (!index) {
-    await local.remove([`${a.id}:index`, `${a.id}:index2`, `${a.id}:index3`]);
+    await local.remove([`${a.id}:index`, `${a.id}:index2`, `${a.id}:index3`, `${a.id}:index4`]);
     return 'sync'; // loadVaults syncs it after the lock is released
   }
   try {
@@ -293,7 +306,7 @@ async function loadAccount(a, s) {
     if (!validList(cached)) throw new Error('cached list is invalid');
     await setList(a, cached, false);
   } catch {
-    await local.remove([`${a.id}:index`, `${a.id}:index2`, `${a.id}:index3`, `${a.id}:index4`]);
+    await local.remove([`${a.id}:index`, `${a.id}:index2`, `${a.id}:index3`, `${a.id}:index4`, `${a.id}:index5`]);
     return 'sync'; // loadVaults syncs it after the lock is released
   }
 }
@@ -472,7 +485,7 @@ function unlockView() {
       e.preventDefault();
       run(btn, err, async () => {
         const opened = await Promise.all(todo.map((a) =>
-          bw.unlock(pw.value, a.email, a.kdf, a.protectedKey).then((k) => setKey(a, k)).then(() => true, (e) => e)));
+          ((from) => bw.unlock(pw.value, a.email, a.kdf, from).then((k) => setKey(a, k, from)))(a.protectedKey).then(() => true, (e) => e)));
         if (!opened.includes(true)) throw new Error([...new Set(opened.map((e) => e?.message || String(e)))].join('\n'));
         const problems = await loadVaults();
         vaultView();
@@ -540,7 +553,7 @@ async function removeAccount(a) {
     const stored = await local.get(`${p}ids`);
     const ids = Array.isArray(stored[`${p}ids`]) ? stored[`${p}ids`] : [];
     try {
-      await local.remove([`${p}index`, `${p}index2`, `${p}index3`, `${p}index4`, `${p}eq`, `${p}ids`, `${p}profile`, ...ids.map((id) => `${p}c:${id}`)]);
+      await local.remove([`${p}index`, `${p}index2`, `${p}index3`, `${p}index4`, `${p}index5`, `${p}eq`, `${p}ids`, `${p}profile`, ...ids.map((id) => `${p}c:${id}`)]);
     } finally {
       await session.remove([`${p}key`, `${p}list`, `${p}writes`]);
     }
@@ -575,7 +588,7 @@ async function lockAll() {
 async function fullItem(a, raw) {
   if (!a || !keys[a.id] || !raw || typeof raw !== 'object') throw new Error('Login is no longer available; sync and try again');
   const { [`${a.id}:profile`]: profile } = await local.get(`${a.id}:profile`);
-  if (!profile || typeof profile !== 'object' || typeof profile.privateKey !== 'string') throw new Error('Login profile is missing; sync and try again');
+  if (!profile || typeof profile !== 'object') throw new Error('Login profile is missing; sync and try again');
   const [item] = await bw.decryptVault({ profile, ciphers: [raw] }, keys[a.id]);
   if (!item) throw new Error('Could not decrypt this login; sync and try again');
   return { ...item, a: a.id };
@@ -655,7 +668,7 @@ async function deleteItem(item) {
   });
 }
 
-async function saveItem(a, item, value, authorize = async () => true) {
+async function saveItem(a, item, value, authorize = async () => true, onSend = () => {}) {
   let saved = false;
   if (acct(a.id) !== a || !keys[a.id]) return saved;
   if (item && (!item.raw || item.raw.edit === false)) throw new Error(item?.raw?.edit === false ? 'This login is read-only' : 'Login is no longer available; sync and try again');
@@ -663,9 +676,15 @@ async function saveItem(a, item, value, authorize = async () => true) {
   // raw cipher here would turn a concurrent edit into an overwrite instead
   // of letting the server's lastKnownRevisionDate reject it.
   if (!await authorize()) return saved;
+  // reading the answer needs it; found out only after sending, trying again would make a second login
+  const { [`${a.id}:profile`]: profile } = await local.get(`${a.id}:profile`);
+  if (!profile || (profile.privateKey && !await bw.decrypt(profile.privateKey, keys[a.id]).catch(() => null))) throw new Error('This vault has not been downloaded yet; sync and try again');
   let raw;
   try {
-    raw = await bw.saveCipher(sess(a), keys[a.id], item, value); // outside the lock, like syncAccount
+    raw = await bw.saveCipher(sess(a), keys[a.id], item, value, async () => { // outside the lock, like syncAccount
+      if (!await authorize()) throw new Error('Cancelled');
+      onSend();
+    });
   } catch (e) {
     if (/\(409\)|out of date/i.test(e?.message || '')) throw new Error('Login changed elsewhere; sync and try again');
     throw e;
@@ -678,7 +697,7 @@ async function saveItem(a, item, value, authorize = async () => true) {
       await storeCipher(a, raw, !!item);
       saved = true;
     }
-  });
+  }).catch((e) => { throw new Error(`Saved, but this list could not be updated; sync instead of saving again (${e.message})`); });
   return saved;
 }
 
@@ -799,9 +818,10 @@ function vaultView() {
     onchange: async () => {
       await withStateLock(async () => {
         const latest = normalizedAccounts((await local.get('accounts')).accounts);
+        const held = await session.get(latest.map((a) => `${a.id}:key`));
         const next = latest.map((a) => {
-          const copy = { ...a }, key = keys[a.id];
-          if (neverLock.checked && key) copy.persistKey = bw.b64(key);
+          const copy = { ...a }, key = held[`${a.id}:key`];
+          if (neverLock.checked && key) copy.persistKey = key;
           else delete copy.persistKey;
           return copy;
         });
@@ -897,9 +917,16 @@ function closeSave() {
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'session') return;
   const has = (key) => Object.prototype.hasOwnProperty.call(changes, key);
-  if (mode === 'save' && has(`save:${modeKey}`) && changes[`save:${modeKey}`].newValue === undefined) return closeSave();
+  if (mode === 'save' && has(`save:${modeKey}`) && changes[`save:${modeKey}`].newValue === undefined) {
+    if (!saveSent) return closeSave();
+    saveDropped = true;
+  }
   if (mode === 'pk' && has(`pk:${modeKey}`) && changes[`pk:${modeKey}`].newValue === undefined) return answer(CANCEL);
   let other = false; // another window changed a list
+  for (const [k, v] of Object.entries(changes)) { // or logged in again with a new key
+    const id = k.endsWith(':key') && k.slice(0, -4), key = id && keys[id] && keyBytes(v.newValue);
+    if (key && bw.b64(key) !== bw.b64(keys[id])) (keys[id] = key, delete lists[id], other = true);
+  }
   for (const [k, v] of Object.entries(changes)) {
     const id = k.endsWith(':list') && k.slice(0, -5);
     if (!id || !keys[id] || !v.newValue || v.newValue === JSON.stringify(lists[id])) continue;
@@ -1034,11 +1061,31 @@ function passkeyView() {
 function saveView() {
   if (mode !== 'save' || !sv) return closeSave();
   const { kind, username, password, origin } = sv;
-  const expires = sv.expires;
+  const offer = sv;
+  let expires = sv.expires;
   const err = h('p', { className: 'err' });
   const close = closeSave;
-  const valid = () => sv && sv.expires === expires && Number.isFinite(expires) && expires > Date.now();
-  saveTimer = setTimeout(() => sv?.expires === expires && close(), Math.max(0, expires - Date.now()));
+  const live = () => sv === offer && !saveCancelled;
+  const valid = () => live() && !saveDropped && expires > Date.now();
+  // Asks the server first: another window's save may not have reached the list. The other vaults' lists are only as new as their
+  // last sync, so a match there asks instead of dropping the login; they are read from the session because one may have been
+  // unlocked after this window opened.
+  let anyway; // the vault that was asked about
+  const isSaved = async (a) => {
+    let timer;
+    await Promise.race([syncAccount(a), new Promise((_, no) => { timer = setTimeout(() => no(new Error(`${a.label}: the server does not answer. Nothing was saved; try again`)), 20e3); })])
+      .finally(() => clearTimeout(timer));
+    const lists = await session.get(accounts.map((x) => `${x.id}:list`));
+    const has = ({ id }) => JSON.parse(lists[`${id}:list`] || '[]').some((i) => i.password === password
+      && (i.username || '').toLowerCase() === (username || '').toLowerCase() && bw.matches(i, `${origin}/`, equiv.get(id)));
+    if (has(a)) return true;
+    const other = anyway !== a.id && accounts.find(has);
+    if (other) {
+      anyway = a.id;
+      throw new Error(`Already saved in ${other.label}. Save again to add it to ${a.label} too`);
+    }
+    return false;
+  };
   const target = kind === 'add' && unlocked().length > 1 && h('select', {}, unlocked().map((a) => h('option', { value: a.id }, a.label)));
   // the logins an update can mean: the same username may be saved for several apps of one site
   const choices = (kind === 'update' && sv.choices || []).filter((c) => keys[c.a]);
@@ -1048,21 +1095,28 @@ function saveView() {
   const save = h('button', {
     className: 'primary',
     onclick: () => run(save, err, async () => {
-      if (saveCancelled || !valid()) return close();
-      const choice = choices[which ? which.value : 0];
-      if (kind === 'update' && !choice) return close();
-      const a = acct(choice?.a || (target ? target.value : unlocked()[0].id));
-      if (!a || !keys[a.id]) return close();
-      const item = choice ? await loadItem(choice) : null;
       if (!valid()) return close();
-      if (item?.password === password) return close(); // saved elsewhere meanwhile
-      if (item && (item.username !== choice.username || item.rev !== choice.rev)) throw new Error('This login changed meanwhile; update it by hand');
-      const saved = await saveItem(a, item, item ? { ...item, password }
-        : { name: new URL(origin).hostname, username, password, totp: '', notes: '', uris: [origin] }, valid);
-      if (!saved) return close();
-      close();
+      clearTimeout(saveTimer); // pressed in time, so it no longer runs out
+      try { await send(); } catch (e) {
+        if (live()) expires = Date.now() + 60e3, saveTimer = setTimeout(close, 60e3); // time to read it and try again
+        throw e;
+      } finally { saveSent = false; }
     }),
   }, kind === 'add' ? 'Save' : 'Update');
+  const send = async () => {
+    const choice = choices[which ? which.value : 0];
+    if (kind === 'update' && !choice) return close();
+    const a = acct(choice?.a || (target ? target.value : unlocked()[0].id));
+    if (!a || !keys[a.id]) return close();
+    const item = choice ? await loadItem(choice) : null;
+    if (!live()) return close();
+    if (item?.password === password) return close(); // saved elsewhere meanwhile
+    if (item && (item.username !== choice.username || item.rev !== choice.rev)) throw new Error('This login changed meanwhile; update it by hand');
+    // one at a time, so that the second of two tabs offering a login sees it saved
+    await withLock('bwlite:offer', async () => !(!item && await isSaved(a)) && saveItem(a, item, item ? { ...item, password }
+      : { name: new URL(origin).hostname, username, password, totp: '', notes: '', uris: [origin] }, async () => live(), () => { saveSent = true; }));
+    close();
+  };
   const never = kind === 'add' && h('button', {
     title: `Never offer to save logins for ${new URL(origin).hostname}`,
     onclick: async () => {

@@ -1,17 +1,17 @@
 // One shared transaction boundary for every popup/background context.
 // Web Locks are shared by extension contexts (Chrome 111 is the minimum
 // supported version). The queue is only a fallback for one-context test runs.
-const LOCK = 'bwlite:state';
-let fallback = Promise.resolve();
+const queues = {};
 
-export function withStateLock(fn) {
+export function withLock(name, fn) {
   if (globalThis.navigator?.locks?.request) {
-    return navigator.locks.request(LOCK, { mode: 'exclusive' }, fn);
+    return navigator.locks.request(name, { mode: 'exclusive' }, fn);
   }
-  const job = fallback.catch(() => {}).then(fn);
-  fallback = job.catch(() => {});
+  const job = (queues[name] || Promise.resolve()).catch(() => {}).then(fn);
+  queues[name] = job.catch(() => {});
   return job;
 }
+export const withStateLock = (fn) => withLock('bwlite:state', fn);
 
 // Storage has no compare-and-swap operation. Keeping the read, mutation and
 // write in the same Web Lock makes patches from two popup windows commute

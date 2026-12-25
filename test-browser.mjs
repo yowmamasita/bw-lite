@@ -11,6 +11,7 @@ import https from 'node:https';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import * as bw from './bw.js';
+import * as cose from './cose.js';
 
 if (!process.env.CHROME && !process.env.FIREFOX) throw new Error('set CHROME and/or FIREFOX to a browser binary');
 if (!process.env.PART) { // each browser and each third of the tests in its own process, at the same time
@@ -37,11 +38,17 @@ async function until(what, check, ms = 6000) {
 
 const users = new Map(); // email -> { password, kdf, key, protectedKey, privateKey, ciphers, code?, domains }
 const server = { delay: null, after: null, fail: null, expired: false, log: [] }; // delay(path) before and after(path) once it is stored -> promise, fail(path) -> { status, body }
-async function addUser(email, password, kdf, more = {}) {
-  const mk = await bw.makeMasterKey(password, email, kdf), key = crypto.getRandomValues(new Uint8Array(64));
+// V2=1 runs everything with accounts on V2 encryption, as new ones are; without it only the test that is about it does.
+const v2Key = () => {
+  const b = cose.encode(new Map([[1, 4], [2, crypto.getRandomValues(new Uint8Array(16))], [3, -70010], [4, [3, 4, 5, 6]], [-1, crypto.getRandomValues(new Uint8Array(32))]]));
+  return new Uint8Array([...b, ...Array(Math.max(1, 65 - b.length)).fill(Math.max(1, 65 - b.length))]);
+};
+const b7 = async (bytes) => `7.${bw.b64(await bytes)}`;
+async function addUser(email, password, kdf, { v2 = !!process.env.V2, ...more } = {}) {
+  const mk = await bw.makeMasterKey(password, email, kdf), key = v2 ? v2Key() : crypto.getRandomValues(new Uint8Array(64));
   const rsa = await crypto.subtle.generateKey({ name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-1' }, true, ['encrypt', 'decrypt']);
   const user = { email, kdf, key, hash: await bw.passwordHash(mk, password), protectedKey: await bw.encrypt(key, await bw.stretch(mk)),
-    privateKey: await bw.encrypt(new Uint8Array(await crypto.subtle.exportKey('pkcs8', rsa.privateKey)), key), ciphers: new Map(), domains: {}, orgs: [], publicKey: rsa.publicKey, ...more };
+    privateKey: await (v2 ? (x) => b7(cose.wrapKey(x, key)) : (x) => bw.encrypt(x, key))(new Uint8Array(await crypto.subtle.exportKey('pkcs8', rsa.privateKey))), ciphers: new Map(), domains: {}, orgs: [], publicKey: rsa.publicKey, ...more };
   users.set(email, user);
   return user;
 }
@@ -60,14 +67,40 @@ const body = async (q) => { let s = ''; for await (const c of q) s += c; return 
 // Bitwarden also keeps an item's fields in one JSON string, `data`. It sends that along, and one that comes back is stored
 // instead of the fields beside it.
 const inData = ({ name, notes, login, fields, passwordHistory }) => ({ name, notes, login, fields, passwordHistory });
-const withData = (c) => ({ ...c, data: JSON.stringify(inData(c)) });
+const sealed = (c) => !!c.data?.includes('format_version');
+// To a V2 account it sends personal items sealed in one piece. They are kept here field by field all the same, for the tests.
+const PASSKEY = ['credentialId', 'keyType', 'keyAlgorithm', 'keyCurve', 'keyValue', 'rpId', 'userHandle', 'userName', 'counter', 'rpName', 'userDisplayName', 'discoverable'];
+async function toClient(user, c) {
+  if (user.key.length === 64 || c.organizationId || c.key) return { ...c, data: JSON.stringify(inData(c)) };
+  const d = async (x) => (x ? new TextDecoder().decode(await bw.decrypt(x, user.key)) : null), all = (list, fn) => Promise.all((list || []).map(async (x) => new Map(await fn(x)))), l = c.login;
+  try {
+    const own = crypto.getRandomValues(new Uint8Array(64)), type = [['type', 'login']];
+    for (const k of ['username', 'password', 'totp']) type.push([k, await d(l[k])]);
+    type.push(['passwordRevisionDate', l.passwordRevisionDate || null], ['uris', await all(l.uris, async (u) => [['uri', await d(u.uri)], ['match', u.match ?? null]])],
+      ['fido2Credentials', await all(l.fido2Credentials, async (f) => [...await Promise.all(PASSKEY.map(async (k) => [k, await d(f[k]).then((x) => (k === 'counter' ? Number(x) : k === 'discoverable' ? x === 'true' : x))])), ['creationDate', f.creationDate]])]);
+    const s = await cose.sealItem(new Map([['name', await d(c.name)], ['notes', await d(c.notes)], ['typeData', new Map(type)], ['fields', await all(c.fields, (x) => Object.entries(x))],
+      ['passwordHistory', await all(c.passwordHistory, async (h) => [['password', await d(h.password)], ['lastUsedDate', h.lastUsedDate]])]]));
+    return { ...c, name: null, notes: null, login: null, fields: null, passwordHistory: null, key: await b7(cose.wrapKey(own, user.key)),
+      data: JSON.stringify({ format_version: 1, wrapped_cek: await bw.encrypt(s.key, own), envelope: bw.b64(s.envelope) }) };
+  } catch { return c; } // one that can't be decrypted
+}
+async function fromClient(user, j) {
+  if (!sealed(j)) return j.data ? JSON.parse(j.data) : inData(j);
+  const own = await bw.decrypt(j.key, user.key), { wrapped_cek: cek, envelope } = JSON.parse(j.data), c = await cose.openItem(bw.unb64(envelope), await bw.decrypt(cek, own));
+  const e = async (x) => (x === null || x === undefined ? null : bw.encrypt(String(x), user.key)), all = (list, fn) => Promise.all((list || []).map(async (x) => Object.fromEntries(await fn(x)))), l = c.get('typeData');
+  return { name: await e(c.get('name')), notes: await e(c.get('notes')), key: null, fields: await all(c.get('fields'), (x) => [...x]),
+    passwordHistory: await all(c.get('passwordHistory'), async (h) => [['password', await e(h.get('password'))], ['lastUsedDate', h.get('lastUsedDate')]]),
+    login: { username: await e(l.get('username')), password: await e(l.get('password')), totp: await e(l.get('totp')), passwordRevisionDate: l.get('passwordRevisionDate'),
+      uris: await all(l.get('uris'), async (u) => [['uri', await e(u.get('uri'))], ['match', u.get('match')]]),
+      fido2Credentials: l.get('fido2Credentials')?.length ? await all(l.get('fido2Credentials'), async (f) => [...await Promise.all(PASSKEY.map(async (k) => [k, await e(f.get(k))])), ['creationDate', f.get('creationDate')]]) : undefined } };
+}
 
 async function vaultServer(q, r) {
   const text = await body(q), path = new URL(q.url, 'http://x').pathname;
   const send = (status, j) => { r.writeHead(status, { 'Content-Type': 'application/json' }); r.end(j === undefined ? '' : JSON.stringify(j)); };
   server.log.push(`${q.method} ${path}`);
   const snapshot = path === '/api/sync' && users.get(JSON.parse(Buffer.from((q.headers.authorization || '').split('.')[1] || 'e30', 'base64url')).sub);
-  const synced = snapshot && { profile: { privateKey: snapshot.privateKey, organizations: snapshot.orgs }, ciphers: structuredClone([...snapshot.ciphers.values()].map(withData)), domains: snapshot.domains };
+  const synced = snapshot && { profile: { privateKey: snapshot.privateKey, organizations: snapshot.orgs }, ciphers: structuredClone([...snapshot.ciphers.values()]), domains: snapshot.domains };
   await server.delay?.(path);
   const failure = server.fail?.(path);
   if (failure) return send(failure.status, failure.body || {});
@@ -77,6 +110,7 @@ async function vaultServer(q, r) {
     if (f.get('grant_type') === 'refresh_token' && !server.expired) return send(200, { access_token: f.get('refresh_token'), expires_in: 3600 });
     const user = users.get(f.get('username'));
     if (user?.hash !== f.get('password')) return send(400, { ErrorModel: { Message: 'Username or password is incorrect. Try again' } });
+    if (user.key.length > 64 && q.headers['bitwarden-client-version'] < '2026.10.1') return send(400, { ErrorModel: { Message: 'Please update your app to continue using Bitwarden' } });
     const given = f.get('twoFactorToken'), by = f.get('twoFactorProvider');
     if ((user.code || user.mail) && !(given && ((given === user.code && by === '0') || (given === user.mail && by === '1') || (given === 'remembered' && by === '5')))) {
       if (given && by === '1') return send(400, { ErrorModel: { Message: 'Two-step token is invalid. Try again.' } });
@@ -90,21 +124,22 @@ async function vaultServer(q, r) {
     if (user?.hash !== j.masterPasswordHash || !q.headers['device-identifier']) return send(400, { message: 'Username or password is incorrect' });
     return user.mail = String(100000 + ++user.mails), send(200);
   }
-  if (synced) return send(200, synced);
+  if (synced) return send(200, { ...synced, ciphers: await Promise.all(synced.ciphers.map((c) => toClient(snapshot, c))) });
   const user = users.get(JSON.parse(Buffer.from(q.headers.authorization.split('.')[1], 'base64url')).sub);
   if (path === '/api/accounts/profile') return send(200, { privateKey: user.privateKey });
   const [, id, action] = path.match(/^\/api\/ciphers(?:\/([\w-]+))?(?:\/(\w+))?$/) || [];
   const stored = user.ciphers.get(id);
   if (action === 'delete') return stored.deletedDate = revision(), send(200);
   const j = JSON.parse(text);
+  if (!j.organizationId && j.encryptedByKeyId !== (user.key.length > 64 ? cose.keyId(user.key) : undefined)) return send(400, { message: 'Cipher was not encrypted with the current user key. Please try again.' });
   if (stored && j.lastKnownRevisionDate !== stored.revisionDate) { // what Vaultwarden and Bitwarden answer
     return send(400, { message: 'The client copy of this cipher is out of date. Resync the client and try again.' });
   }
-  const cipher = { edit: true, viewPassword: true, deletedDate: null, ...stored, ...j, ...(j.data ? JSON.parse(j.data) : inData(j)), id: id || crypto.randomUUID(), revisionDate: revision() };
+  const cipher = { edit: true, viewPassword: true, deletedDate: null, ...stored, ...j, ...await fromClient(user, j), id: id || crypto.randomUUID(), revisionDate: revision() };
   delete cipher.data;
   user.ciphers.set(cipher.id, cipher);
   await server.after?.(path);
-  return send(200, withData(cipher));
+  return send(200, await toClient(user, cipher));
 }
 
 // --- fake sites ------------------------------------------------------------
@@ -700,6 +735,167 @@ test('save a new login', async () => {
   const q = await visit(url('new'));
   await menuOf(q, '#user'); // and it is there to fill at once
   await q.close();
+});
+
+test('one login offered in two tabs is saved once', async () => {
+  const tabs = [];
+  for (let n = 0; n < 2; n++) {
+    const p = await visit(url('new'));
+    await submitLogin(p, 'twotabs', 'pw-two');
+    await waitAt(p, '/welcome');
+    await bar(p);
+    tabs.push([p, await reviewSave(p)]);
+  }
+  let release;
+  const held = new Promise((r) => (release = r)), before = server.log.length;
+  server.delay = (path) => path === '/api/ciphers' && held;
+  for (const [, w] of tabs) await button(w, 'Save'); // the second while the first is on its way
+  await until('the first save', () => server.log.slice(before).includes('POST /api/ciphers'));
+  await sleep(200);
+  server.delay = null;
+  release();
+  for (const [p, w] of tabs) await gone(w), await p.close();
+  const made = (await Promise.all([work, ben].map(async (u) => (await decrypted(u)).filter((i) => i.username === 'twotabs').map((i) => [u, i.id])))).flat();
+  assert.equal(made.length, 1);
+});
+
+test('an offer sees a login saved where its window could not', async () => {
+  const twins = async (name) => {
+    const tabs = [];
+    for (let n = 0; n < 2; n++) {
+      const p = await visit(url('new'));
+      await submitLogin(p, name, 'pw-two');
+      await waitAt(p, '/welcome');
+      await bar(p);
+      tabs.push(p);
+    }
+    return tabs;
+  };
+  const made = async (name) => (await Promise.all([work, ben].map(decrypted))).flat().filter((i) => i.username === name).length;
+  { // the first window saves, but cannot store the list
+    const [p, q] = await twins('unstored'), w = await reviewSave(p);
+    const x = await reviewSave(q);
+    await w.eval(() => { const set = chrome.storage.local.set; chrome.storage.local.set = (v) => (Object.keys(v).some((k) => k.includes(':c:')) && window.sent ? Promise.reject(new Error('disk full')) : set.call(chrome.storage.local, v));
+      const f = window.fetch; window.fetch = (u, o) => { if (o?.method === 'POST' && /ciphers$/.test(u)) window.sent = true; return f(u, o); }; });
+    await button(w, 'Save');
+    await shows(w, 'Saved, but this list could not be updated');
+    await button(x, 'Save');
+    await gone(x);
+    assert.equal(await made('unstored'), 1);
+    await w.close(); await p.close(); await q.close();
+  }
+  { // a vault that was locked when the window opened has it by now
+    const [p, q] = await twins('unlocked'), any = await popupTab();
+    const { accounts } = await storage(any, 'local'), id = accounts.find((a) => a.email === work.email).id, all = await storage(any, 'session');
+    const part = { [`${id}:key`]: all[`${id}:key`], [`${id}:list`]: all[`${id}:list`] };
+    await any.eval((keys) => chrome.storage.session.remove(keys), Object.keys(part));
+    // and a third vault, to change to after the question
+    const third = await addUser('third@site.example', 'x', { kdf: 0, kdfIterations: 5000 }), tokens = { access: jwt(third.email), refresh: jwt(third.email), expires: Date.now() + 36e5 };
+    await any.eval(async (a, key) => {
+      await chrome.storage.local.set({ accounts: [...(await chrome.storage.local.get('accounts')).accounts, a] });
+      await chrome.storage.session.set({ [`${a.id}:key`]: key, [`${a.id}:list`]: '[]' });
+    }, { id: 'third', server: VAULT, email: third.email, label: 'Third', kdf: third.kdf, protectedKey: third.protectedKey, tokens, lastSync: Date.now() }, bw.b64(third.key));
+    try {
+      const x = await reviewSave(q);
+      await any.eval((v) => chrome.storage.session.set(v), part);
+      await addCipher(work, { name: 'By another window', username: 'unlocked', password: 'pw-two', uris: [new URL(url('new')).origin] });
+      await reload(any);
+      await button(any, 'sync');
+      await until('it in the list', async () => (await cached(any)).some((i) => i.username === 'unlocked'));
+      // it says so, whatever that vault's server does, and adds it only when asked again
+      const choose = (to) => x.eval((v) => (document.querySelector('select').value = v), to), target = accounts.find((a) => a.id !== id).id;
+      await choose(target);
+      let syncs = 0;
+      server.delay = (path) => path === '/api/sync' && syncs++ > 0 && new Promise(() => {}); // only the vault it goes to is asked
+      await button(x, 'Save');
+      await shows(x, 'Already saved in');
+      assert.equal(await made('unlocked'), 1);
+      assert.equal(syncs, 1, target);
+      server.delay = null;
+      await choose('third'); // the answer was about another vault
+      await button(x, 'Save');
+      await shows(x, 'to add it to Third too');
+      assert.equal(third.ciphers.size, 0);
+      await button(x, 'Save');
+      await gone(x);
+      assert.deepEqual([await made('unlocked'), third.ciphers.size], [1, 1]);
+    } finally {
+      server.delay = null;
+      await any.eval(async () => {
+        const { local, session } = chrome.storage, mine = async (area) => Object.keys(await area.get(null)).filter((k) => k.startsWith('third:'));
+        await local.set({ accounts: (await local.get('accounts')).accounts.filter((a) => a.id !== 'third') });
+        await session.remove(await mine(session)), await local.remove(await mine(local));
+      });
+    }
+    await reload(any);
+    for (const u of [work, ben]) for (const i of await decrypted(u)) if (['unlocked', 'unstored'].includes(i.username)) u.ciphers.delete(i.id);
+    await button(any, 'sync');
+    await until('them gone', async () => !(await cached(any)).some((i) => ['unlocked', 'unstored'].includes(i.username)));
+    await any.close(); await p.close(); await q.close();
+  }
+});
+
+test('an offer whose save is on its way stays until the answer, and a vault that does not load does not keep it empty', async () => {
+  const any = await popupTab();
+  const offer = async (name) => {
+    const p = await visit(url('new'));
+    await submitLogin(p, name, 'pw-slow');
+    await waitAt(p, '/welcome');
+    await bar(p);
+    return p;
+  };
+  const p = await offer('slowly');
+  await any.eval(async (ms) => { // about to run out
+    const all = await chrome.storage.session.get(null);
+    for (const k in all) if (k.startsWith('save:')) await chrome.storage.session.set({ [k]: { ...all[k], expires: Date.now() + ms } });
+  }, 4000);
+  const w = await reviewSave(p);
+  let release;
+  const held = new Promise((r) => (release = r)), before = server.log.length;
+  try {
+    server.delay = (path) => path === '/api/ciphers' && held;
+    server.fail = (path) => path === '/api/ciphers' && { status: 502, body: {} };
+    await button(w, 'Save');
+    await until('the save', () => server.log.slice(before).includes('POST /api/ciphers'));
+    await any.eval(async () => chrome.storage.session.remove(Object.keys(await chrome.storage.session.get(null)).filter((k) => k.startsWith('save:')))); // the site's next page made it moot
+    await sleep(4200);
+    release();
+    await shows(w, 'may have been saved');
+    Object.assign(server, { delay: null, fail: null });
+    await button(w, 'Save'); // withdrawn meanwhile, so not again
+    await gone(w);
+    assert.equal(server.log.slice(before).filter((l) => l === 'POST /api/ciphers').length, 1);
+  } finally { release(); Object.assign(server, { delay: null, fail: null }); }
+  await p.close();
+  // withdrawn before it went out: the checks were still running
+  const r = await offer('withdrawn'), v = await reviewSave(r);
+  let go;
+  const checking = new Promise((x) => (go = x)), from = server.log.length;
+  try {
+    server.delay = (path) => path === '/api/accounts/profile' && checking;
+    await button(v, 'Save');
+    await until('the check', () => server.log.slice(from).includes('GET /api/accounts/profile'));
+    await any.eval(async () => chrome.storage.session.remove(Object.keys(await chrome.storage.session.get(null)).filter((k) => k.startsWith('save:'))));
+    await gone(v);
+  } finally { go(); server.delay = null; }
+  await sleep(300);
+  assert.ok(!server.log.slice(from).includes('POST /api/ciphers'));
+  await r.close();
+
+  const q = await offer('unloaded');
+  const { accounts } = await storage(any, 'local'), id = accounts.find((a) => a.email === work.email).id;
+  await any.eval(async (i) => { await chrome.storage.session.remove(`${i}:list`); await chrome.storage.local.remove(`${i}:index5`); }, id);
+  try {
+    server.delay = (path) => path === '/api/sync' && new Promise(() => {});
+    const x = await reviewSave(q);
+    await shows(x, 'Save the login for unloaded?');
+    await button(x, 'Not now');
+    await gone(x);
+  } finally { server.delay = null; }
+  await reload(any);
+  await button(any, 'sync');
+  await until('both lists', async () => Object.keys(await storage(any, 'session')).filter((k) => k.endsWith(':list')).length === 2);
+  await any.close(); await q.close();
 });
 
 test('the same login again is not offered; a changed password is an update', async () => {
@@ -2211,6 +2407,29 @@ test('sync: two at once and a save in between all finish, and every window follo
   for (const x of [p, q, r]) await x.close();
 });
 
+test('an account without a private key can add and edit; a save the list cannot take says it was saved', async () => {
+  const p = await popupTab(), old = [work.privateKey, ben.privateKey], had = new Set([...work.ciphers.keys(), ...ben.ciphers.keys()]);
+  work.privateKey = ben.privateKey = null;
+  await button(p, 'sync');
+  await until('the sync', async () => Object.entries(await storage(p, 'local')).filter(([k]) => k.endsWith(':profile')).every(([, v]) => v.privateKey === null));
+  await button(p, 'new');
+  await form(p, { Name: 'Keyless', Username: 'keyless', Password: 'x' });
+  await button(p, 'Save');
+  await until('the list', () => has(p, '#search'));
+  await button(p, 'new');
+  await form(p, { Name: 'Unlisted', Username: 'unlisted', Password: 'x' });
+  await p.eval(() => { const set = chrome.storage.local.set; chrome.storage.local.set = (v) => (Object.keys(v).some((k) => k.includes(':c:')) ? Promise.reject(new Error('disk full')) : set.call(chrome.storage.local, v)); });
+  await button(p, 'Save');
+  await shows(p, 'Saved, but this list could not be updated');
+  [work.privateKey, ben.privateKey] = old;
+  const added = [work, ben].flatMap((u) => [...u.ciphers.keys()].filter((id) => !had.has(id)).map((id) => u.ciphers.delete(id)));
+  assert.equal(added.length, 2);
+  await reload(p);
+  await button(p, 'sync');
+  await until('both gone', async () => !(await cached(p)).some((i) => ['keyless', 'unlisted'].includes(i.username)));
+  await p.close();
+});
+
 test('a save counts even when the server is gone right after', async () => {
   const p = await popupTab(), q = await popupTab();
   let release;
@@ -2515,6 +2734,7 @@ test('a new device code is asked for', async () => {
   await form(p, { 'Master password': 'master three' });
   await button(p, 'Send a new code');
   await until('a login without a code', () => server.log.slice(asked).includes('POST /identity/connect/token'));
+  await until('the answer', () => p.eval(() => !document.querySelector('.primary').disabled));
   await shows(p, 'Code emailed to you');
   await form(p, { 'Code emailed': '777777' });
   await button(p, 'Log in');
@@ -2527,18 +2747,89 @@ test('a new device code is asked for', async () => {
 });
 
 test('an account upgraded to V2 encryption elsewhere: says so and saves nothing with the old key', async () => {
+  if (process.env.V2) return;
   const p = await popupTab(), old = [work.privateKey, ben.privateKey], count = work.ciphers.size + ben.ciphers.size;
   work.privateKey = ben.privateKey = '7.AAAA';
   try {
     await button(p, 'new'); // before any sync could tell
     await form(p, { Name: 'Lost', Username: 'x', Password: 'y' });
     await button(p, 'Save');
-    await shows(p, 'new encryption (V2)');
+    await shows(p, 'encryption key was changed in another app. Log in again');
     await button(p, 'Cancel');
     await button(p, 'sync');
-    await shows(p, 'new encryption (V2)');
+    await shows(p, 'encryption key was changed in another app. Log in again');
     assert.equal(work.ciphers.size + ben.ciphers.size, count, 'nothing sent');
   } finally { [work.privateKey, ben.privateKey] = old; }
+  await p.close();
+});
+
+test('an account on V2 encryption: log in, fill the list, save, edit, reopen, and an upgraded one logs in again in place', async () => {
+  const user = await addUser('v2@site.example', 'master five', { kdf: 0, kdfIterations: 5000 }, { v2: false });
+  await addCipher(user, { name: 'Upgraded', username: 'up', password: 'pw', uris: ['https://up.example'], match: 3 });
+  const p = await popupTab();
+  const login = async () => {
+    await button(p, 'Vaults (2)').catch(() => button(p, 'Vaults (3)'));
+    await button(p, 'Add vault');
+    await form(p, { Server: VAULT, Email: user.email, 'Master password': 'master five', Label: 'Five' });
+    await button(p, 'Log in');
+    await until('the list', () => has(p, '#search'));
+  };
+  await login();
+  // another app upgrades the account: a new key, and every login encrypted again
+  const [{ name, username, password }] = await decrypted(user), next = await addUser(user.email, 'master five', user.kdf, { v2: true });
+  await addCipher(next, { name, username, password, uris: ['https://up.example'], match: 3 });
+  await button(p, 'sync');
+  await shows(p, 'Log in again with Add vault');
+  // the first sync after that fails: the old list is gone, not kept beside the new key
+  const q = await popupTab(), stored = async () => (await storage(p, 'local')).accounts.at(-1), { id } = await stored();
+  server.fail = (path) => path === '/api/sync' && { status: 500, body: { message: 'server is down' } };
+  await button(p, 'Vaults (3)');
+  await button(p, 'Add vault');
+  await form(p, { Server: VAULT, Email: user.email, 'Master password': 'master five' });
+  await button(p, 'Log in');
+  await shows(p, 'server is down');
+  const session = await storage(p, 'session');
+  assert.deepEqual([session[`${id}:key`], session[`${id}:list`]], [bw.b64(next.key), undefined]);
+  // nothing can be saved to a vault that isn't there yet: it would arrive, look failed, and be sent again
+  await reload(p);
+  const asked = server.log.length;
+  await until('the list', () => has(p, '#search'));
+  await button(p, 'new');
+  await p.eval((v) => { const s = document.querySelector('select'); s.value = v; s.dispatchEvent(new Event('change')); }, id);
+  await form(p, { Name: 'Twice', Password: 'x' });
+  await button(p, 'Save');
+  await shows(p, 'not been downloaded yet');
+  assert.ok(!server.log.slice(asked).includes('POST /api/ciphers'));
+  // the window opened before that no longer shows the old list, and keeps the new key, not its old one
+  await until('the old list to go', async () => !(await text(q)).includes('UPGRADED') && !(await text(q)).includes('Upgraded'));
+  await q.eval(() => document.querySelector('input[type=checkbox]').click());
+  await until('the kept key', async () => (await stored()).persistKey);
+  assert.equal((await stored()).persistKey, bw.b64(next.key));
+  await q.eval(() => document.querySelector('input[type=checkbox]').click());
+  await until('no kept key', async () => !(await stored()).persistKey);
+  await q.close();
+  server.fail = null;
+  await reload(p);
+  await until('the list, synced', async () => (await storage(p, 'session'))[`${id}:list`]);
+  assert.equal((await storage(p, 'local')).accounts.length, 3, 'the same vault');
+  assert.equal((await stored()).protectedKey, next.protectedKey);
+  const find = async (words) => { await p.eval((w) => { const s = document.querySelector('#search'); s.value = w; s.dispatchEvent(new Event('input')); }, words); await until('only that one', async () => (await p.eval(() => [...document.querySelectorAll('button')].filter((b) => b.textContent === 'edit').length)) === 1 && (await text(p)).toLowerCase().includes(words.toLowerCase())); };
+  await find('Upgraded');
+  await button(p, 'edit');
+  await until('its password', () => p.eval(() => [...document.querySelectorAll('label')].find((l) => /^Password/.test(l.firstChild.textContent))?.querySelector('input').value === 'pw'));
+  await form(p, { Password: 'pw2', Notes: 'nöte' });
+  await button(p, 'Save');
+  await until('the edit', async () => (await decrypted(next))[0].password === 'pw2');
+  const [saved] = await decrypted(next);
+  assert.deepEqual([saved.name, saved.username, saved.notes, saved.uris, saved.m, saved.raw.passwordHistory.length], ['Upgraded', 'up', 'nöte', ['https://up.example'], [3], 1]);
+  await until('the list again', () => has(p, '#search'));
+  await reload(p);
+  await until('the list from the session', () => has(p, '#search'));
+  await find('Upgraded');
+  await button(p, 'Vaults (3)');
+  await button(p, 'Remove', 2);
+  await button(p, 'Sure?');
+  await until('two vaults', async () => (await storage(p, 'local')).accounts.length === 2);
   await p.close();
 });
 
@@ -2679,7 +2970,7 @@ test('damaged caches are rebuilt', async () => {
   await p.eval(async () => {
     const [s, l] = [await chrome.storage.session.get(null), await chrome.storage.local.get(null)];
     await chrome.storage.session.set(Object.fromEntries(Object.keys(s).filter((k) => k.endsWith(':list')).map((k) => [k, '{broken'])));
-    await chrome.storage.local.set(Object.fromEntries(Object.keys(l).filter((k) => k.endsWith(':index4')).map((k) => [k, '2.broken|x|y'])));
+    await chrome.storage.local.set(Object.fromEntries(Object.keys(l).filter((k) => k.endsWith(':index5')).map((k) => [k, '2.broken|x|y'])));
   });
   await p.close();
   const q = await visit(url('site')); // the background meets them first

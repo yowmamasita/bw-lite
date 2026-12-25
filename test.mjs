@@ -9,6 +9,7 @@ import { dirname, join } from 'node:path';
 import vm from 'node:vm';
 import * as bw from './bw.js';
 import { argon2id, blake2b } from './argon2.js';
+import * as cose from './cose.js';
 import { mutateAccounts, withStateLock } from './coord.js';
 import { fillTab } from './autofill.js';
 import { chrome as submitChrome, firefox as submitFirefox } from './store.mjs';
@@ -41,7 +42,7 @@ if (process.argv.includes('--package')) {
     assert.equal('service_worker' in b, dir === 'dist/bw-lite', 'Firefox has no service worker');
     for (const path of [m.action.default_popup, 'background.js', 'LICENSE', ...Object.values(m.icons), ...Object.values(m.action.default_icon),
       ...m.content_scripts.flatMap((c) => c.js)]) await visit(path);
-    assert.ok(seen.has('argon2.js') && seen.has('popup.js'), 'imports are followed');
+    assert.ok(seen.has('argon2.js') && seen.has('cose.js') && seen.has('popup.js'), 'imports are followed');
   }
   console.log('packages ok');
   process.exit(0);
@@ -92,10 +93,183 @@ for (const bad of [{ iterations: 0 }, { memory: 31 }, { parallelism: 0 }, { iter
   await assert.rejects(argon2id(new Uint8Array(8), new Uint8Array(32), { iterations: 1, memory: 64, parallelism: 4, ...bad }), /Bad Argon2 settings/);
 }
 console.log('argon2id ok');
+{ // V2 encryption, from the bottom up
+  const hex = (b) => Buffer.from(b).toString('hex'), bytes = (h) => Uint8Array.from(Buffer.from(h, 'hex')), te = new TextEncoder();
+  for (const [k, aad, ct] of [ // https://c2sp.org/XAES-256-GCM#test-vectors
+    ['01', '', 'ce546ef63c9cc60765923609b33a9a1974e96e52daf2fcf7075e2271'],
+    ['03', 'c2sp.org/XAES-256-GCM', '986ec1832593df5443a179437fd083bf3fdb41abd740a21f71eb769d'],
+  ]) {
+    const [key, iv] = await cose.xaes(bytes(k.repeat(32)), te.encode('ABCDEFGHIJKLMNOPQRSTUVWX'), 'encrypt');
+    assert.equal(hex(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: te.encode(aad) }, key, te.encode('XAES-256-GCM'))), ct);
+  }
+  // RFC 8949, appendix A
+  for (const [h, v] of [['00', 0], ['17', 23], ['1818', 24], ['1903e8', 1000], ['1a000f4240', 1e6], ['1b000000e8d4a51000', 1e12], ['20', -1], ['3903e7', -1000], ['f4', false], ['f5', true], ['f6', null],
+    ['40', new Uint8Array()], ['4401020304', bytes('01020304')], ['6449455446', 'IETF'], ['62c3bc', 'ü'], ['80', []], ['8301820203820405', [1, [2, 3], [4, 5]]], ['a201020304', new Map([[1, 2], [3, 4]])]]) {
+    assert.deepEqual(cose.decode(bytes(h)), v);
+    assert.equal(hex(cose.encode(v)), h);
+  }
+  // not finished, too long, not the shortest form, open-ended, tag, float, undefined, a key twice, bad UTF-8, a huge list
+  for (const h of ['', '18', '8201', '0000', '1801', '1b0000000000000001', '1bffffffffffffffff', '9fff', 'c001', 'f93c00', 'f7', 'a201010102', '61ff', '9affffffff', '5affffffff']) assert.throws(() => cose.decode(bytes(h)), undefined, h);
+
+  // An account as the official web vault 2026.11.5 made it, with a login that it and BW Lite both edited
+  const official = JSON.parse(await readFile(new URL('testdata/v2-account.json', import.meta.url), 'utf8')), { email, password, kdf } = official;
+  await assert.rejects(bw.unlock('wrong', email, kdf, official.protectedKey), /Wrong master password/);
+  const key = await bw.unlock(password, email, kdf, official.protectedKey);
+  assert.ok(bw.isKey(key) && key.length > 64);
+  assert.ok(![new Uint8Array(65), new Uint8Array(63), new Uint8Array(0), key.slice(1), null, 'x'].some(bw.isKey), 'nothing else is a key');
+  const open = (ciphers, profile = { privateKey: official.privateKey }, k = key) => bw.decryptVault({ profile, ciphers }, k);
+  const [login] = await open([official.cipher]);
+  assert.deepEqual([login.name, login.username, login.password, login.totp, login.notes, login.uris, login.passkeys.length, login.passkeys[0].counter, login.passkeys[0].discoverable],
+    ['Again BW Lite', 'ben', 'pw4', 'JBSWY3DPEHPK3PXP', 'nöte', ['https://example.com', 'https://b.example'], 1, '0', 'true']);
+  const inside = async (c) => { const d = JSON.parse(c.data); return cose.openItem(bw.unb64(d.envelope), await bw.decrypt(d.wrapped_cek, await bw.decrypt(c.key, key))); };
+  const envelope = bw.unb64(JSON.parse(official.cipher.data).envelope), before = await inside(official.cipher);
+  assert.deepEqual(cose.encode(cose.decode(envelope)), envelope, 'written the same way');
+
+  const s = { server: 'https://vault.example', tokens: { access: `x.${Buffer.from('{"sub":"user"}').toString('base64url')}.x`, expires: Date.now() + 60e3 } }, realFetch = globalThis.fetch;
+  let sent, privateKey = official.privateKey;
+  globalThis.fetch = async (_u, o) => (assert.equal(o.headers['Bitwarden-Client-Version'], '2026.10.1', 'V2 needs it, and from 2026.11.1 on logins may come with parts left out'),
+    o.body && (sent = JSON.parse(o.body)), { ok: true, text: async () => JSON.stringify({ id: 'i', revisionDate: 'd', privateKey }) });
+  // an edit keeps everything this extension doesn't show
+  await bw.saveCipher(s, key, login, { ...login, name: 'Näme', password: 'pw5', uris: ['https://b.example', 'https://new.example'] });
+  let after = await inside(sent);
+  assert.deepEqual([after.get('name'), after.get('typeData').get('password'), after.get('passwordHistory')[0].get('password'), after.get('passwordHistory').length], ['Näme', 'pw5', 'pw4', before.get('passwordHistory').length + 1]);
+  assert.ok(before.get('fields').length && before.get('typeData').get('fido2Credentials').length);
+  assert.deepEqual([after.get('fields'), after.get('typeData').get('fido2Credentials'), after.get('typeData').get('httpAuthenticationEnabled')],
+    [before.get('fields'), before.get('typeData').get('fido2Credentials'), before.get('typeData').get('httpAuthenticationEnabled')]);
+  assert.deepEqual([sent.key, sent.name, sent.login, sent.encryptedByKeyId], [official.cipher.key, null, null, cose.keyId(key)]);
+  assert.ok(!JSON.stringify(sent).includes('pw5'));
+  const cek = async (c) => hex(await bw.decrypt(JSON.parse(c.data).wrapped_cek, await bw.decrypt(c.key, key)));
+  const first = await cek(sent);
+  await bw.saveCipher(s, key, login, { ...login, password: '\ufeffpw' });
+  assert.equal(new Set([first, await cek(sent), await cek(official.cipher)]).size, 3, 'a new key for every save');
+  assert.equal((await open([{ ...sent, id: 'b' }]))[0].password, '\ufeffpw', 'a byte order mark is part of it');
+  // a new one, with a passkey
+  const passkey = { ...login.passkeys[0], counter: '7', discoverable: 'false', creationDate: '2026-12-25T00:00:00.000Z' };
+  await bw.saveCipher(s, key, null, { name: 'New', username: '', password: 'x', totp: '', notes: '', uris: [], passkey });
+  after = (await inside(sent)).get('typeData');
+  assert.deepEqual([after.get('username'), after.get('uris'), after.get('fido2Credentials')[0].get('counter'), after.get('fido2Credentials')[0].get('discoverable'), sent.login], [null, [], 7, false, null]);
+  const { creationDate, ...plain } = passkey;
+  assert.deepEqual((await open([{ ...sent, id: 'n', revisionDate: '1' }]))[0].passkeys, [plain]);
+
+  // logins of organizations, and older ones, are still encrypted field by field
+  const orgKey = crypto.getRandomValues(new Uint8Array(64));
+  const spki = nodeCrypto.createPublicKey({ key: Buffer.from(await bw.decrypt(official.privateKey, key)), format: 'der', type: 'pkcs8' });
+  const wrapped = `4.${nodeCrypto.publicEncrypt({ key: spki, oaepHash: 'sha1' }, orgKey).toString('base64')}`;
+  const field = async (id, organizationId, k) => ({ id, type: 1, revisionDate: '1', organizationId, name: await bw.encrypt(id, k), login: { password: await bw.encrypt('p', k), uris: [] } });
+  assert.equal((await open([{ ...await field('bom', null, orgKey), login: { password: await bw.encrypt('\ufeffpw', orgKey) } }], {}, orgKey))[0].password, '\ufeffpw', 'the same on V1');
+  const mixed = [await field('org', 'o', orgKey), await field('old', null, key), await field('sealed for another', 'pq', orgKey), official.cipher];
+  const warn = console.warn; console.warn = () => {};
+  const list = await open(mixed, { privateKey: official.privateKey, organizations: [{ id: 'o', key: wrapped }, { id: 'pq', key: 'AAAA' }] });
+  assert.deepEqual(list.map((i) => i.name), ['Again BW Lite', 'old', 'org']);
+  for (const i of list.slice(1)) {
+    await bw.saveCipher(s, key, i, { ...i, password: 'p2' });
+    assert.ok(!sent.data && sent.login.password.startsWith(i.name === 'org' ? '2.' : '7.'), 'and stay that way');
+    assert.equal(sent.encryptedByKeyId, i.name === 'org' ? undefined : cose.keyId(key));
+    assert.equal((await open([sent], { privateKey: official.privateKey, organizations: [{ id: 'o', key: wrapped }] }))[0].password, 'p2');
+  }
+
+  // the wrong key, a changed byte, or something else in its place opens nothing
+  const other = await (async () => { const m = cose.decode(key.slice(0, -key.at(-1))); m.set(-1, crypto.getRandomValues(new Uint8Array(32))); const b = cose.encode(m); return new Uint8Array([...b, 1]); })();
+  assert.ok(bw.isKey(other));
+  const text = await bw.encrypt('täxt', key), flipped = bw.unb64(text.slice(2));
+  assert.equal(new TextDecoder().decode(await bw.decrypt(text, key)), 'täxt');
+  for (const n of [0, 31, 32, 33, 5000]) assert.equal((await bw.decrypt(await bw.encrypt('x'.repeat(n), key), key)).length, n);
+  flipped[flipped.length - 1] ^= 1;
+  await assert.rejects(bw.decrypt(text, other));
+  await assert.rejects(bw.decrypt(`7.${bw.b64(flipped)}`, key));
+  for (const at of [10, 40]) { const b = bw.unb64(text.slice(2)); b[at] ^= 1; await assert.rejects(bw.decrypt(`7.${bw.b64(b)}`, key), undefined, 'the header is covered too'); }
+  await assert.rejects(cose.openItem(bw.unb64(text.slice(2)), key), /Not a vault item/);
+  await assert.rejects(bw.decrypt(text, orgKey), /changed in another app/);
+  await assert.rejects(bw.encrypt(new Uint8Array(64), key), /Only text/);
+  for (const data of [official.cipher.data.replace('"format_version":1', '"format_version":2'), 'no JSON', undefined]) assert.deepEqual(await open([{ ...official.cipher, data }]), [], 'another form is left out');
+  assert.equal((await open([{ ...official.cipher, data: official.cipher.data.replace('format_version', 'format\\u005fversion') }])).length, 1);
+  console.warn = warn;
+
+  // a key from before an upgrade, or the other way round, writes nothing
+  sent = null;
+  privateKey = `7.${bw.b64(await cose.wrapKey(orgKey, other))}`; // logged in again with the new key, the form is still the old one
+  await assert.rejects(bw.saveCipher(s, other, login, { ...login, password: 'x' }), /older vault key/);
+  await assert.rejects(bw.saveCipher(s, other, { ...list[1] }, { ...list[1], password: 'x' }), /older vault key/);
+  await assert.rejects(bw.saveCipher(s, orgKey, null, { name: 'x', uris: [] }), /changed in another app/);
+  privateKey = await bw.encrypt('of the account', orgKey); // V1, changed to another V1 key
+  await assert.rejects(bw.saveCipher(s, crypto.getRandomValues(new Uint8Array(64)), null, { name: 'x', uris: [] }), /changed in another app/);
+  await assert.rejects(bw.saveCipher(s, key, null, { name: 'x', uris: [] }), /Log in again/);
+  assert.equal(sent, null);
+  { // V1: the key changes between the check and the save
+    const v1 = crypto.getRandomValues(new Uint8Array(64)), fetchNow = globalThis.fetch;
+    const [mine, others] = [await bw.encrypt('p', v1), await bw.encrypt('p', orgKey)];
+    for (const [after, fails] of [[mine, false], [others, /changed during the save/], [null, /^Error: Saved, but the server did not answer/]]) {
+      let posted = false;
+      globalThis.fetch = async (_u, o) => {
+        if (o.method === 'POST') posted = true;
+        else if (posted && !after) throw new TypeError('offline'); // it is saved, and says so
+        return { ok: true, text: async () => JSON.stringify(o.method === 'POST' ? { id: 'n', revisionDate: 'd' } : { privateKey: posted ? after : mine }) };
+      };
+      const saving = bw.saveCipher(s, v1, null, { name: 'x', uris: [] });
+      await (fails ? assert.rejects(saving, fails) : saving);
+    }
+    // no answer to the second look: it says so, and a passkey then doesn't go to the site. A login of an organization isn't under this key, so there is none.
+    let looks = 0;
+    globalThis.fetch = async (_u, o) => (o.method === 'POST' || o.method === 'PUT' || !looks++ ? { ok: true, text: async () => JSON.stringify(o.method === 'GET' ? { privateKey: mine } : { id: 'n', revisionDate: 'd' }) } : new Promise(() => {}));
+    const { setTimeout: wait } = globalThis, waits = [];
+    globalThis.setTimeout = (f, ms) => (waits.push(ms), wait(f, ms / 1000));
+    try {
+      await assert.rejects(bw.saveCipher(s, v1, null, { name: 'x', uris: [], passkey }), /The site was not given this passkey/);
+      looks = 0;
+      await assert.rejects(bw.saveCipher(s, v1, null, { name: 'x', uris: [] }), /^Error: Saved, but the server did not answer/);
+    } finally { globalThis.setTimeout = wait; }
+    assert.deepEqual(waits, [20e3, 20e3]);
+    looks = 0;
+    await bw.saveCipher(s, v1, { id: 'o', key: orgKey, uris: [], raw: { id: 'o', organizationId: 'o', login: {} } }, { name: 'x', uris: [] });
+    assert.equal(looks, 1);
+    // no request but the download of the vault may hang for good
+    const limits = {};
+    globalThis.fetch = async (u, o) => { limits[`${o.method} ${new URL(u).pathname.split('/').at(-1)}`] = !!o.signal; return { ok: true, json: async () => ({ access_token: 'new', expires_in: 3600 }), text: async () => JSON.stringify({ id: 'n', revisionDate: 'd', privateKey: mine }) }; };
+    await bw.saveCipher(s, v1, null, { name: 'x', uris: [] });
+    await bw.api(s, '/sync');
+    await bw.api({ ...s, onTokens: () => {}, tokens: { ...s.tokens, refresh: 'r', expires: 0 } }, '/accounts/profile');
+    assert.deepEqual(limits, { 'GET profile': true, 'POST ciphers': true, 'GET sync': false, 'POST token': true });
+    // the last moment to stop a save is after the checks; an edit without an answer says it may be there too
+    const mineItem = { id: 'e', key: v1, uris: [], raw: { id: 'e', login: {} } }, calls = [];
+    globalThis.fetch = async (_u, o) => { calls.push(o.method); if (o.method !== 'GET') throw new Error('timed out'); return { ok: true, text: async () => JSON.stringify({ privateKey: mine }) }; };
+    await assert.rejects(bw.saveCipher(s, v1, mineItem, { name: 'x', uris: [] }, () => { calls.push('go'); throw new Error('Cancelled'); }), /Cancelled/);
+    await assert.rejects(bw.saveCipher(s, v1, mineItem, { name: 'x', uris: [] }), /may have been saved/);
+    assert.deepEqual(calls, ['GET', 'go', 'GET', 'PUT']);
+    // no real answer to the check: nothing is sent
+    for (const body of ['', '{}']) {
+      globalThis.fetch = async (_u, o) => (assert.equal(o.method, 'GET'), { ok: true, text: async () => body });
+      await assert.rejects(bw.saveCipher(s, v1, null, { name: 'x', uris: [] }), /Nothing was saved/);
+    }
+    // a token that runs out during the checks is renewed before that moment, not after it
+    const order = [], short = { ...s, onTokens: () => {}, tokens: { ...s.tokens, refresh: 'r', expires: Date.now() + 90e3 } };
+    globalThis.fetch = async (u, o) => (order.push(`${o.method} ${new URL(u).pathname.split('/').at(-1)}`), { ok: true, json: async () => ({ access_token: s.tokens.access, expires_in: 3600 }), text: async () => JSON.stringify({ id: 'n', revisionDate: 'd', privateKey: mine }) });
+    await bw.saveCipher(short, v1, null, { name: 'x', uris: [] }, () => { order.push('go'); });
+    assert.deepEqual(order, ['GET profile', 'POST token', 'go', 'POST ciphers', 'GET profile']);
+    // a token answer that was cut off or is something else is not kept
+    for (const json of [async () => { throw new DOMException('cut off', 'TimeoutError'); }, async () => ({}), async () => { throw new SyntaxError('a page'); }]) {
+      const old = { access: 'old', refresh: 'r', expires: 0 }, t = { ...s, tokens: old, onTokens: () => assert.fail('kept') };
+      globalThis.fetch = async () => ({ ok: true, json });
+      await assert.rejects(bw.api(t, '/accounts/profile'), /cut off|did not answer as/);
+      assert.equal(t.tokens, old);
+    }
+    globalThis.fetch = fetchNow;
+  }
+  // a new login whose answer is lost may be there already; one that was refused is not
+  privateKey = null; // an account without one can save too
+  const answering = globalThis.fetch;
+  for (const [post, says] of [[() => { throw new TypeError('Failed to fetch'); }, /may have been saved/], [() => ({ ok: false, status: 502, text: async () => '' }), /may have been saved/],
+    [() => ({ ok: true, text: async () => '' }), /may have been saved/], [() => ({ ok: true, text: async () => '{}' }), /may have been saved/],
+    [() => ({ ok: true, text: async () => '{"id":"request-1","error":"bad gateway"}' }), /may have been saved/], [() => ({ ok: false, status: 400, text: async () => 'no' }), /^Error: POST .ciphers failed \(400\)/]]) {
+    globalThis.fetch = async (u, o) => (o.method === 'POST' ? post() : answering(u, o));
+    await assert.rejects(bw.saveCipher(s, key, null, { name: 'x', uris: [] }), says);
+  }
+  globalThis.fetch = realFetch;
+  console.log('V2 encryption ok');
+}
 const jwt = `x.${Buffer.from(JSON.stringify({ sub: 'user' })).toString('base64url')}.x`;
 const oldFetch = globalThis.fetch;
 let savedBody;
-globalThis.fetch = async (_url, options) => (options.body && (savedBody = JSON.parse(options.body)), { ok: true, text: async () => JSON.stringify({ id: 'saved' }) });
+globalThis.fetch = async (_url, options) => (options.body && (savedBody = JSON.parse(options.body)), { ok: true, text: async () => JSON.stringify({ id: 'saved', revisionDate: 'd', privateKey: null }) });
 const rawUnknown = { id: 'raw', revisionDate: '1', type: 1, data: '{"Name":"2.old"}', opaque: 'keep', login: {} };
 await bw.saveCipher({ server: 'https://vault.example', tokens: { access: jwt, expires: Date.now() + 60e3 } }, k,
   { id: 'raw', raw: rawUnknown, key: k, password: 'old', uris: [] },
@@ -152,7 +326,7 @@ await bw.saveCipher({ server: 'https://vault.example', tokens: { access: jwt, ex
     assert.equal((await bw.prelogin('https://vault.example', 'a@b.C')).salt, undefined, 'the email in another case, as the official apps read it');
   }
   globalThis.fetch = async (u) => (String(u).includes('prelogin') ? answer(200, { kdf: 0, kdfIterations: 5000 }) : answer(400, { ErrorModel: { Message: 'Please update your app to continue using Bitwarden' } }));
-  await assert.rejects(bw.login('https://vault.example', 'a@b.c', 'pw', 'd'), /new encryption \(V2\)/, 'updating BW Lite would not help');
+  await assert.rejects(bw.login('https://vault.example', 'a@b.c', 'pw', 'd'), /newer version of BW Lite/, 'which is all that helps');
 }
 globalThis.fetch = oldFetch;
 assert.equal(savedBody.opaque, 'keep', 'unknown cipher fields survive an edit');
@@ -223,7 +397,7 @@ assert.deepEqual(bw.forSite(grouped, 'https://shared.example/', (i) => perVaultE
 { // an edited URL keeps the match type of the URL in its place
   const k = crypto.getRandomValues(new Uint8Array(64)), realFetch = globalThis.fetch;
   let body;
-  globalThis.fetch = async (_, o) => (o.body && (body = JSON.parse(o.body)), { ok: true, text: async () => '{}' });
+  globalThis.fetch = async (_, o) => (o.body && (body = JSON.parse(o.body)), { ok: true, text: async () => '{"id":"i","revisionDate":"d","privateKey":null}' });
   const s = { server: 'https://vault.example', tokens: { access: `x.${btoa('{"sub":"u"}')}.y`, expires: Infinity } };
   const old = { id: 'c', key: k, uris: ['https://old.example'], raw: { id: 'c', login: { uris: [{ uri: '2.x', match: 3 }] } } };
   await bw.saveCipher(s, k, old, { name: 'n', uris: ['https://new.example'] }).finally(() => (globalThis.fetch = realFetch));
@@ -557,7 +731,7 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
 { // "Never lock" after a browser restart: reading the vault from disk changes storage, which must not drop the offer
   const key = new Uint8Array(64).fill(5);
   await localStore.set({ accounts: [{ id: 'n', label: 'N', persistKey: bw.b64(key) }],
-    'n:index4': await bw.encrypt(JSON.stringify([{ id: 'n1', name: 'N', username: 'kept', password: 'p', uris: ['https://two.example'] }]), key) });
+    'n:index5': await bw.encrypt(JSON.stringify([{ id: 'n1', name: 'N', username: 'kept', password: 'p', uris: ['https://two.example'] }]), key) });
   await sessionStore.clear();
   await sendRuntime({ bwliteSubmit: { username: 'after-restart', password: 'pw' } }, { tab: { id: 12 }, url: 'https://two.example/login' });
   assert.equal(sessionStore.data.get('pending:12')?.offer?.username, 'after-restart');
@@ -1201,7 +1375,7 @@ assert.equal(vault.length, 1);
 assert.deepEqual([vault[0].name, vault[0].username, vault[0].password, vault[0].uris], ['Example', 'ben', 'pw1', ['https://example.com']]);
 // add a custom field the extension doesn't show, to make sure edits keep it
 const raw = vault[0].raw;
-await bw.api(s, `/ciphers/${raw.id}`, 'PUT', { ...raw, encryptedFor: me, attachments: undefined, fields: [{ type: 0, name: await bw.encrypt('pin', r.userKey), value: await bw.encrypt('1234', r.userKey) }] });
+await bw.api(s, `/ciphers/${raw.id}`, 'PUT', { ...raw, data: undefined, encryptedFor: me, attachments: undefined, fields: [{ type: 0, name: await bw.encrypt('pin', r.userKey), value: await bw.encrypt('1234', r.userKey) }] });
 vault = await bw.decryptVault(await bw.api(s, '/sync'), r.userKey);
 await bw.saveCipher(s, r.userKey, vault[0], { ...vault[0], password: 'pw2', uris: ['https://example.com', 'https://login.example.org'] });
 const sync = await bw.api(s, '/sync');
@@ -1248,19 +1422,24 @@ console.log('per-item cipher key ok');
 // Organization item
 const orgKey = crypto.getRandomValues(new Uint8Array(64));
 const wrapped = '4.' + bw.b64(await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, reg.publicKey, orgKey));
-const org = await bw.api(s, '/organizations', 'POST', { name: 'Org', billingEmail: email, key: wrapped, collectionName: await bw.encrypt('Default', orgKey), planType: 0 });
+const org = await bw.api(s, '/organizations', 'POST', { name: 'Org', billingEmail: email, key: wrapped, collectionName: await bw.encrypt('Default', orgKey), planType: 0,
+  keys: { publicKey: bw.b64(new Uint8Array(await crypto.subtle.exportKey('spki', reg.publicKey))), encryptedPrivateKey: await bw.encrypt('unused', orgKey) } })
+  .catch((e) => { if (!/not self hosted/.test(e.message)) throw e; }); // Bitwarden's own server wants a licence for one
+let shared = keyed;
+if (org) {
 const cols = await bw.api(s, `/organizations/${org.id}/collections`);
 await bw.api(s, '/ciphers/create', 'POST', {
   cipher: { type: 1, encryptedFor: me, organizationId: org.id, name: await bw.encrypt('Shared', orgKey), login: { password: await bw.encrypt('orgpw', orgKey) } },
   collectionIds: [cols.data[0].id],
 });
 vault = await bw.decryptVault(await bw.api(s, '/sync'), r.userKey);
-let shared = vault.find((i) => i.name === 'Shared');
+shared = vault.find((i) => i.name === 'Shared');
 assert.equal(shared.password, 'orgpw');
 await bw.saveCipher(s, r.userKey, shared, { ...shared, password: 'orgpw2' });
 shared = (await bw.decryptVault(await bw.api(s, '/sync'), r.userKey)).find((i) => i.name === 'Shared');
 assert.equal(shared.password, 'orgpw2');
 console.log('organization item read + edit ok');
+}
 
 // Delete moves to the trash
 await bw.deleteCipher(s, shared.id);
@@ -1282,3 +1461,34 @@ const email2 = `argon-${run}@example.com`;
 const reg2 = await register(email2, { kdf: 1, kdfIterations: 3, kdfMemory: 64, kdfParallelism: 4 });
 assert.deepEqual((await bw.login(SERVER, email2, PASSWORD, deviceId)).userKey, reg2.userKey);
 console.log('argon2id login ok');
+
+v2: { // the same on V2 encryption, with the account the official web vault made
+  const { email: mail, password, register } = JSON.parse(await readFile(new URL('testdata/v2-account.json', import.meta.url), 'utf8')), json = { method: 'POST', headers: { 'Content-Type': 'application/json' } };
+  const token = await (await fetch(`${SERVER}/identity/accounts/register/send-verification-email`, { ...json, body: JSON.stringify({ email: mail, name: 'test' }) })).text();
+  const made = await fetch(`${SERVER}/identity/accounts/register/finish`, { ...json, body: JSON.stringify({ ...register, emailVerificationToken: token.replace(/^"|"$/g, '') }) });
+  if (!made.ok) assert.match(await made.text(), /already|Invalid email verification/, 'made in an earlier run at most');
+  const v = await bw.login(SERVER, mail, password, crypto.randomUUID()), w = { server: SERVER, tokens: v.tokens };
+  assert.ok(v.userKey.length > 64);
+  if (!(await bw.api(w, '/accounts/profile')).privateKey) { console.log('V2 encryption: this server does not have it'); break v2; } // Vaultwarden before 1.38
+  const list = async () => { const y = await bw.api(w, '/sync'); return bw.decryptVault(y, v.userKey); };
+  const clear = async () => { for (const x of await list()) if (['Sealed', 'Old'].includes(x.name)) await bw.deleteCipher(w, x.id); };
+  await clear();
+  await bw.saveCipher(w, v.userKey, null, { name: 'Sealed', username: 'u', password: 'p1', notes: 'n', uris: ['https://example.com'], passkey: created.passkey });
+  const mine = async () => (await list()).find((x) => x.name === 'Sealed');
+  let i = await mine();
+  assert.ok(i.raw.data.includes('format_version') && !i.raw.login);
+  const saved = await bw.saveCipher(w, v.userKey, i, { ...i, password: 'p2' });
+  assert.equal((await bw.decryptVault({ profile: {}, ciphers: [saved] }, v.userKey))[0].password, 'p2', 'the answer has it too');
+  await assert.rejects(bw.saveCipher(w, v.userKey, { ...i, raw: { ...i.raw, revisionDate: '2020-01-01T00:00:00.000000Z' } }, { ...i, password: 'clobber' }), /out of date/i);
+  i = await mine();
+  const { creationDate, ...passkey } = created.passkey;
+  assert.deepEqual([i.name, i.username, i.password, i.notes, i.uris, i.passkeys], ['Sealed', 'u', 'p2', 'n', ['https://example.com'], [{ ...passkey, userDisplayName: passkey.userDisplayName || '' }]]);
+  // field by field, as one from before an upgrade
+  await bw.api(w, '/ciphers', 'POST', { type: 1, encryptedFor: (await bw.api(w, '/accounts/profile')).id, name: await bw.encrypt('Old', v.userKey), login: { password: await bw.encrypt('o1', v.userKey) } });
+  const old = (await list()).find((x) => x.name === 'Old');
+  await bw.saveCipher(w, v.userKey, old, { ...old, password: 'o2' });
+  assert.equal((await list()).find((x) => x.name === 'Old').password, 'o2');
+  await clear();
+  assert.equal(await mine(), undefined);
+  console.log('V2 encryption: log in, create, edit, passkey, older login ok');
+}
