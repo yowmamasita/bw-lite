@@ -441,11 +441,13 @@ assert.ok(sentTabs.length > before, 'the current-origin login can create a save 
   await sendRuntime({ bwliteSubmit: { username: '12345678', password: '', guess: true } }, page);
   assert.equal(pending().offer.username, 'frank', 'a code after the password keeps the offer');
   await sendRuntime({ bwliteSubmit: { username: '', password: 'theirs' } }, page);
-  assert.equal(pending(), undefined, 'a password after a code or a number is not given to anyone');
+  assert.equal(pending().offer, undefined, 'a password after a code or a number is not given to anyone');
+  await sendRuntime({ bwliteSubmit: { username: '', password: 'theirs' } }, page);
+  assert.equal(pending().offer, undefined, 'nor when it is sent again (Show, then Sign in)');
   await sendRuntime({ bwliteSubmit: { username: 'frank', password: 'wrong' } }, page);
   assert.ok(pending().offer);
   await sendRuntime({ bwliteSubmit: { username: 'frank', password: '445566', unsure: true } }, page);
-  assert.equal(pending(), undefined, 'an unclear password drops the offer');
+  assert.equal(pending().offer, undefined, 'an unclear password drops the offer');
   await sendRuntime({ bwliteSubmit: { username: 'frank', password: 'wrong' } }, page);
   await sendRuntime({ bwliteSubmit: { username: '12345678', password: '', guess: false } }, page);
   await sendRuntime({ bwliteSubmit: { username: '', password: 'theirs' } }, page);
@@ -464,7 +466,7 @@ assert.ok(sentTabs.length > before, 'the current-origin login can create a save 
   chrome.tabs.get = get;
   sentTabs.splice(sentTabs.findIndex(([id]) => id === 8), 1);
 }
-const offerKey = sentTabs.at(-1)[1].bwliteBar;
+const offerKey = sentTabs.findLast(([id, m]) => id === 7 && m.bwliteBar)[1].bwliteBar;
 assert.equal((await sessionStore.get(`save:${offerKey}`))[`save:${offerKey}`].username, 'bob', 'a previous origin username must not leak into the offer');
 assert.equal((await sessionStore.get(`save:${offerKey}`))[`save:${offerKey}`].tabId, 7, 'save offer is tied to its tab');
 assert.equal((await sendRuntime({ bwliteSaveOpen: offerKey }, { tab: { id: 8 }, frameId: 0, url: 'https://two.example/home' })).fallback, true,
@@ -487,7 +489,7 @@ assert.equal(sentTabs.length, subBefore + 1, 'a sign-in that lands on another su
 const subKey = sentTabs.at(-1)[1].bwliteBar;
 assert.equal(sessionStore.data.get(`save:${subKey}`).username, 'carol', 'a two-step login keeps its username');
 assert.equal(sessionStore.data.get(`save:${subKey}`).origin, 'https://login.two.example', 'the offer saves the sign-in page');
-assert.equal(sessionStore.data.has('pending:7'), false, 'a pending login is offered once');
+assert.deepEqual([sessionStore.data.get('pending:7').offer, JSON.stringify(sessionStore.data.get('pending:7')).includes('pw2')], [undefined, false], 'a pending login is offered once');
 assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, frameId: 0, url: 'https://two.example/home' })).opened, true,
   'the save offer opens from another page of the same site');
 { // offers go nowhere once they are old or the tab is on another site, and are dropped either way
@@ -500,7 +502,7 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
   await sessionStore.set({ 'pending:11': { ...sessionStore.data.get('pending:11'), at: Date.now() - 61e3 } });
   await loaded('https://two.example/home');
   assert.equal(sentTabs.length, n);
-  assert.equal(sessionStore.data.has('pending:11'), false);
+  assert.equal(sessionStore.data.get('pending:11').offer, undefined);
 }
 { // "Never lock" after a browser restart: reading the vault from disk changes storage, which must not drop the offer
   const key = new Uint8Array(64).fill(5);

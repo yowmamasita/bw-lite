@@ -101,6 +101,7 @@ const PAGES = {
   '/maskedname': `<input id=user name=username><input id=pw type=password name=secret><button id=go onclick="pw.value='';pw.name='userOtp';this.id='verify'">Next</button>`,
   '/label': `<input id=user name=username><input id=pw type=password name=secret><button id=go onclick="pw.value='';pw.type='text';this.id='verify'">Next</button>`,
   '/shownretry': `<input id=user name=username><input id=pw type=password name=secret><button id=show onclick="pw.type='text'">Show</button><button id=go onclick="window.n?history.pushState(0,'','/home'):(window.n=1);pw.value=''">Sign in</button>`,
+  '/otpstep': `<form method=post action=/step2><input id=user name=code autocomplete=one-time-code><button id=go>Verify</button></form>`,
   '/mfapw': `<input id=user name=username><input id=pw type=password name='mfa[password]'><button id=go onclick="history.pushState(0,'','/home')">Sign in</button>`,
   '/retry': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="history.pushState(0,'','/failed');user.value=pw.value=''">Sign in</button>`,
   '/child': `<input id=user name=username><input id=pw type=password name=password><button id=go onclick="parent.postMessage('in','*')">Sign in</button>`,
@@ -127,7 +128,7 @@ const siteHttp = http.createServer(site), siteHttps = https.createServer(tls, si
 const VAULT = `http://vault.example:${await listen(vaultHttp)}`, insecure = await listen(siteHttp), secure = await listen(siteHttps);
 const url = (host, path = '/login') => `https://${host}.example:${secure}${path}`;
 const plainUrl = (host, path = '/login') => `http://${host}.example:${insecure}${path}`;
-const HOSTS = ['vault', 'site', 'login.site', 'app.site', 'other', 'plain', 'new', 'step', 'show', 'spa', 'never', 'pk', 'frames', 'multi', 'hidden', 'steam', 'locked', 'reprompt', 'once', 'twin', 'mixed', 'many', 'edit'].map((h) => `${h}.example`);
+const HOSTS = ['vault', 'site', 'login.site', 'app.site', 'other', 'plain', 'new', 'step', 'show', 'spa', 'never', 'pk', 'frames', 'multi', 'hidden', 'steam', 'locked', 'reprompt', 'once', 'twin', 'mixed', 'sole', 'path', 'many', 'edit'].map((h) => `${h}.example`);
 
 // --- browsers: open(url), pages(), and per page eval(fn, ...args), click(selector), type(text), press(key), close() -----------------
 
@@ -732,13 +733,77 @@ for (const [what, how] of [['typed', (p) => p.type('123456')], ['pasted', (p) =>
   });
 }
 
-test('filling a login without a password does not keep the password of the one before', async () => {
+test('a second PIN with the password shown closes the first one\'s offer', async () => {
+  const s = await popupTab(), p = await visit(url('step', '/shownretry'));
+  await p.eval(() => { window.n = 1; }); // moves on at once, so the first is offered
+  await p.click('#user'); await p.type('pin-user');
+  await p.click('#pw'); await p.type('111111');
+  await p.click('#show');
+  await p.click('#go');
+  await bar(p);
+  const w = await reviewSave(p);
+  await p.front();
+  await p.click('#pw'); await p.type('222222');
+  await p.press('Escape');
+  await p.click('#go');
+  await gone(w);
+  await until('nothing to be left', async () => !JSON.stringify(await storage(s, 'session')).includes('111111'));
+  await p.close(); await s.close();
+});
+
+test('a retry that asks only for the password keeps its username', async () => {
+  await addCipher(ben, { name: 'Sole', username: 'alice@sole', password: 'pw-sole', uris: ['https://sole.example'] });
+  const s = await popupTab();
+  await button(s, 'sync');
+  await until('the sync', async () => Object.values(await storage(s, 'session')).some((v) => typeof v === 'string' && v.includes('alice@sole')));
+  await s.close();
+  const p = await visit(url('sole', '/step1'));
+  await submitLogin(p, 'bob@sole', null);
+  await waitAt(p, '/step2');
+  await submitLogin(p, null, 'pw-wrong');
+  await waitAt(p, '/welcome');
+  await bar(p);
+  await p.eval(() => { location.href = '/step2'; });
+  await waitAt(p, '/step2');
+  await submitLogin(p, null, 'pw-right');
+  await waitAt(p, '/welcome');
+  await bar(p);
+  const w = await reviewSave(p);
+  await shows(w, 'Save the login for bob@sole?'); // and not an update of alice, the only one saved
+  await button(w, 'Not now');
+  await gone(w);
+  await p.close();
+});
+
+test('a code before a new password is not its username', async () => {
+  const p = await visit(url('step', '/otpstep'));
+  await submitLogin(p, '654321', null);
+  await waitAt(p, '/step2');
+  await submitLogin(p, null, 'pw-reset');
+  await waitAt(p, '/welcome');
+  await bar(p);
+  const w = await reviewSave(p);
+  assert.ok(!(await text(w)).includes('654321'));
+  await button(w, 'Not now');
+  await gone(w);
+  await p.close();
+});
+
+test('filling a login without a password does not keep the one before; a passkey can go to a login for part of the site', async () => {
+  await addCipher(ben, { name: 'Paths', username: 'path-user', password: 'x', uris: ['https://path.example:PORT/account/'.replace('PORT', secure)], match: 2 });
   await addCipher(ben, { name: 'Full', username: 'alice', password: 'pw-alice', uris: ['https://mixed.example'] });
   await addCipher(ben, { name: 'Half', username: 'zoe', uris: ['https://mixed.example'] });
   const s = await popupTab();
   await button(s, 'sync');
   await until('the sync', async () => Object.values(await storage(s, 'session')).some((v) => typeof v === 'string' && v.includes('"zoe"')));
   await s.close();
+  const k = await visit(url('path', '/account/security'));
+  const w = await nextWindow('#pk=', () => start(k, CREATE));
+  await shows(w, 'path-user'); // a login for only this part of the site can take the passkey
+  await button(w, 'Cancel');
+  await answer(k);
+  await gone(w);
+  await k.close();
   const p = await visit(url('mixed'));
   await menuOf(p, '#user');
   await clickInMenu(p, 0);

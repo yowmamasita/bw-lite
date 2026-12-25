@@ -150,6 +150,8 @@ chrome.commands.onCommand.addListener(async (command, tab) => {
 
 // session storage pending:<tabId> -> { at, username, url, origin, offer? }: the service worker is stopped when idle,
 // often between the two steps of a two-step login
+// One at a time and before the navigation they cause: each one builds on what the last left behind.
+let submitting = Promise.resolve();
 async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, credentials) {
   if (!credentials || typeof credentials !== 'object') return;
   let { username, password, href, guess, unsure } = credentials;
@@ -160,12 +162,15 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
   const { [key]: old } = await session.get(key);
   const prev = old && now - old.at <= 60e3 && old.origin === origin ? old : null;
   // Unclear whose or what this password is: offer nothing rather than the wrong thing.
-  if (unsure || (password && !username && prev?.unsure)) return session.remove(key);
+  if (unsure || (password && !username && prev?.unsure)) {
+    await dropOffers(tabId);
+    return session.set({ [key]: { at: now, username: '', url, origin, unsure: true } });
+  }
   if (!password) {
     // The code after a password, sent with the username still on the page or taken for one: the offer stands.
     if (prev?.offer && username === prev.username) return session.set({ [key]: { ...prev, at: now } });
     // Digits from a field nothing names: a code, or another account's number.
-    if (prev?.offer && guess && /^\d{4,10}$/.test(username)) return session.set({ [key]: { ...prev, at: now, unsure: true } });
+    if ((prev?.offer || prev?.unsure) && guess && /^\d{4,10}$/.test(username)) return session.set({ [key]: { ...prev, at: now, unsure: true } });
     return session.set({ [key]: { at: now, username, url, origin } }); // username step of a two-step login
   }
   username ||= prev?.username || '';
@@ -176,9 +181,7 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
   const same = username ? logins.filter((i) => i.username.toLowerCase() === lower) : logins.length === 1 ? logins : [];
   if (logins.some((i) => i.password === password && (!username || i.username.toLowerCase() === lower)) || (!username && !same.length && logins.length)) {
     // e.g. the right password after a wrong one that is still being offered
-    const offers = Object.entries(await session.get(null)).filter(([k, r]) => k.startsWith('save:') && r?.tabId === tabId).map(([k]) => k);
-    await session.remove([`bar:${tabId}`, ...offers]); // closes a window reviewing one, too
-    chrome.tabs.sendMessage(tabId, { bwliteBar: false }, { frameId: 0 }).catch(() => {});
+    await dropOffers(tabId);
     return session.remove(key);
   }
   const offer = same.length ? { kind: 'update', a: same[0].a, id: same[0].id, username: same[0].username,
@@ -194,6 +197,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   if (info.url || info.status === 'complete') badge(tabId, tab.url);
   // loaded, or a single-page app moved to another URL
   if (!(info.status === 'complete' || (info.url && tab.status === 'complete'))) return;
+  await submitting;
   await forgetOffer(tabId, (key, offer) => offer.expires <= Date.now()); // left behind by a page that is gone
   await offerSave(tabId, tab);
 });
@@ -201,7 +205,10 @@ async function offerSave(tabId, tab) {
   const name = `pending:${tabId}`;
   const p = await withStateLock(async () => {
     const { [name]: pending } = await session.get(name);
-    if (pending?.offer) await session.remove(name); // offered once, or dropped
+    if (pending?.offer) { // offered once, or dropped; who it was stays, for a page that asks only for the password again
+      const { offer, ...rest } = pending;
+      await session.set({ [name]: rest });
+    }
     return pending;
   });
   if (!p?.offer) return;
@@ -213,6 +220,12 @@ async function offerSave(tabId, tab) {
   await forgetOffer(tabId); // its bar is replaced
   await session.set({ [`save:${key}`]: { ...p.offer, tabId, expires: Date.now() + 60e3 }, [`bar:${tabId}`]: key });
   chrome.tabs.sendMessage(tabId, { bwliteBar: key }, { frameId: 0 }).catch(() => session.remove(`save:${key}`));
+}
+// Every offer of a tab, its bar and a window reviewing one.
+async function dropOffers(tabId) {
+  const offers = Object.entries(await session.get(null)).filter(([k, r]) => k.startsWith('save:') && r?.tabId === tabId).map(([k]) => k);
+  await session.remove([`bar:${tabId}`, ...offers]);
+  chrome.tabs.sendMessage(tabId, { bwliteBar: false }, { frameId: 0 }).catch(() => {});
 }
 // bar:<tabId> is the offer that tab's save bar shows. Its password goes with the bar, unless its window is open.
 async function forgetOffer(tabId, onlyIf = () => true) {
@@ -327,7 +340,7 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
       : Promise.resolve({ bwliteRes: m.bwliteReq, fallback: true })
     : m?.bwliteMenu === true && sender.tab && http(sender.url) ? menu(sender)
     : typeof m?.bwliteFillKey === 'string' && m.bwliteFillKey.length < 200 && sender.tab && http(sender.url) ? fillFromMenu(m.bwliteFillKey, sender)
-    : m?.bwliteSubmit && sender.tab ? submitted(sender, m.bwliteSubmit).then(() => null)
+    : m?.bwliteSubmit && sender.tab ? (submitting = submitting.then(() => submitted(sender, m.bwliteSubmit)).catch(() => {})).then(() => null)
     : typeof m?.bwliteSaveDrop === 'string' && sender.tab && sender.frameId === 0 ? forgetOffer(sender.tab.id, (key) => key === m.bwliteSaveDrop).then(() => null)
     : requestId(m?.bwliteAbort) && senderOrigin ? abortPasskey(m.bwliteAbort, sender.tab.id).then(() => null)
     : typeof m?.bwliteSaveOpen === 'string' ? openSave(m.bwliteSaveOpen, sender)
@@ -371,7 +384,7 @@ const abortPasskey = (id, tabId) => withStateLock(async () => {
   else aborted.add(id);
 });
 
-async function passkey({ bwliteReq, kind, options: o }, { origin, tab, documentId }) {
+async function passkey({ bwliteReq, kind, options: o }, { origin, url, tab, documentId }) {
   const fallback = { bwliteRes: bwliteReq, fallback: true };
   let page;
   try { page = new URL(origin); } catch { return fallback; }
@@ -391,7 +404,7 @@ async function passkey({ bwliteReq, kind, options: o }, { origin, tab, documentI
   const busy = await withStateLock(async () => {
     if (aborted.delete(bwliteReq)) return 'aborted';
     if (Object.entries(await session.get(null)).some(([k, r]) => k.startsWith('pk:') && r?.tabId === tab.id && r.expires > Date.now())) return true;
-    await session.set({ [`pk:${key}`]: { id: bwliteReq, kind, options: o, origin, rpId, tabId: tab.id, documentId,
+    await session.set({ [`pk:${key}`]: { id: bwliteReq, kind, options: o, origin, url, rpId, tabId: tab.id, documentId,
       expires: Date.now() + Math.min(Math.max(Number(o.timeout) || 300e3, 60e3), 600e3) } });
   });
   if (busy) return { bwliteRes: bwliteReq, error: { name: 'NotAllowedError', message: 'A passkey request is already pending' } };

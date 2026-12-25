@@ -146,7 +146,7 @@ async function start() {
       session.remove(`pk:${modeKey}`);
       return window.close();
     }
-    tab = { id: pk.tabId, url: pk.origin };
+    tab = { id: pk.tabId, url: pk.url || pk.origin }; // the whole URL: a login may match only part of the site
     addEventListener('pagehide', () => answer(CANCEL)); // closing the window cancels
     pkTimer = setTimeout(() => answer(TIMEOUT), pk.expires - Date.now()); // a missing expires times out at once
   }
@@ -996,7 +996,7 @@ function saveView() {
   const target = kind === 'add' && unlocked().length > 1 && h('select', {}, unlocked().map((a) => h('option', { value: a.id }, a.label)));
   // the logins an update can mean: the same username may be saved for several apps of one site
   const choices = (kind === 'update' && sv.choices || []).filter((c) => keys[c.a]);
-  const site = (uri) => { try { return new URL(uri).host; } catch { return uri; } };
+  const site = (uri) => { try { const u = new URL(uri); return u.host + u.pathname.replace(/\/$/, ''); } catch { return uri; } };
   const label = (c) => [c.name || '(no name)', site(c.uri), accounts.length > 1 && acct(c.a)?.label].filter(Boolean).join(' · ');
   const which = choices.length > 1 && h('select', {}, choices.map((c, n) => h('option', { value: n }, label(c))));
   const save = h('button', {

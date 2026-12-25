@@ -30,7 +30,8 @@ if (!globalThis.bwliteFill) {
     const all = [...root.querySelectorAll('input')].filter(visible);
     for (const i of all) if (i.type === 'password') passwords.set(i, identity(i));
     const pw = all.find(isPassword);
-    const texts = (pw ? all.slice(0, all.indexOf(pw)) : all).filter((i) => ['text', 'email', 'tel'].includes(i.type) && !isPassword(i));
+    const texts = (pw ? all.slice(0, all.indexOf(pw)) : all).filter((i) => ['text', 'email', 'tel'].includes(i.type) && !isPassword(i)
+      && !(isCode(i) && (/one-time-code/i.test(i.getAttribute('autocomplete')) || !/user|mail/i.test(i.name + i.id))));
     const named = texts.find((i) => i.type === 'email' || /user|email|login/i.test(i.autocomplete + i.name + i.id));
     const user = pw ? texts.at(-1) : named || (loose && texts.length === 1 ? texts[0] : undefined);
     return { all, user, pw, guess: !pw && user !== named };
