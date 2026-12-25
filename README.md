@@ -38,7 +38,7 @@ The unpacked extension's ID is always `edggmjogcnhnppgfidekhhdjpdjcpdmk`; the st
 
 Your master password never leaves the popup. The vault key and the decrypted list live in the browser's memory-only session storage and are gone when you lock or quit the browser. Never lock keeps the key on disk instead, exactly like Bitwarden's own Never timeout. Cached vault contents on disk are encrypted; account metadata and login tokens are stored in the browser profile. Nothing gets filled without a click or the shortcut. This code hasn't had an independent security review. To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
-Secure notes, cards and identities aren't supported and stay hidden. Two-step login works with authenticator apps and Bitwarden's emailed new device codes.
+Secure notes, cards and identities aren't supported and stay hidden. Two-step login works with authenticator apps and with codes by email, as do Bitwarden's new device codes.
 
 Accounts on Bitwarden's new V2 encryption don't work yet: BW Lite says so when you log in. New accounts on bitwarden.com and on Vaultwarden 1.38 or later use it; accounts made before that keep working until they are upgraded.
 

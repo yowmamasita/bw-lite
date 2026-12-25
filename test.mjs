@@ -113,7 +113,31 @@ await bw.saveCipher({ server: 'https://vault.example', tokens: { access: jwt, ex
   globalThis.fetch = async () => answer(502, {});
   await assert.rejects(bw.login('https://vault.example', 'a@b.c', 'pw', 'd'), /Could not reach the server/);
   globalThis.fetch = async (u) => (String(u).includes('prelogin') ? answer(200, { kdf: 0, kdfIterations: 5000 }) : answer(400, { TwoFactorProviders2: { 7: null } }));
-  await assert.rejects(bw.login('https://vault.example', 'a@b.c', 'pw', 'd'), /Only authenticator-app 2FA/);
+  await assert.rejects(bw.login('https://vault.example', 'a@b.c', 'pw', 'd'), /Only authenticator app and email 2FA/);
+  { // two-step login by email: asked for when it is the only way or chosen, and not again when a code is given
+    const seen = [];
+    let providers = { 1: { Email: 'b***@site.example' } }, status = 200;
+    globalThis.fetch = async (u, o) => {
+      if (String(u).includes('prelogin')) return answer(200, { kdf: 0, kdfIterations: 5000 });
+      if (String(u).endsWith('/api/two-factor/send-email-login')) return seen.push([JSON.parse(o.body), o.headers['Device-Identifier']]), answer(status, { message: 'Too many' });
+      seen.push(new URLSearchParams(o.body));
+      return answer(400, { TwoFactorProviders2: providers });
+    };
+    const fails = async (code, remember) => { seen.length = 0; return bw.login('https://vault.example', 'a@b.c', 'pw', 'dev', code, remember).then(() => assert.fail(), (e) => e); };
+    let e = await fails();
+    assert.deepEqual([e.message, e.need, e.provider, seen.length], ['Code emailed to b***@site.example', '2fa', 1, 2]);
+    assert.deepEqual(seen[1], [{ email: 'a@b.c', masterPasswordHash: seen[0].get('password'), deviceIdentifier: 'dev' }, 'dev']);
+    e = await fails({ kind: '2fa', provider: 1, value: '' });
+    assert.deepEqual([e.provider, seen.length, seen[0].get('twoFactorProvider')], [1, 1, '1'], 'no second mail for an empty code');
+    status = 429;
+    assert.deepEqual([(await fails()).message, (await fails()).need], ['Too many', undefined], 'the mail was not sent');
+    status = 200;
+    providers = { 0: null, 1: { Email: 'b***@site.example' } };
+    e = await fails(undefined, 'old');
+    assert.deepEqual([e.message, e.provider, e.canEmail, seen.length], ['Authenticator code', 0, true, 1]);
+    e = await fails({ kind: 'send' }, 'old');
+    assert.deepEqual([e.provider, seen.length, seen[0].get('twoFactorToken')], [1, 2, null], 'asked for by hand');
+  }
   { // the server's salt is used, now and when unlocking later; an email outside Latin-1 can log in
     const kdf = { kdf: 0, kdfIterations: 5000 }, mail = 'zoë.łukasz@site.example', key = crypto.getRandomValues(new Uint8Array(64));
     const protectedKey = await bw.encrypt(key, await bw.stretch(await bw.makeMasterKey('pw', 'old@site.example', kdf)));

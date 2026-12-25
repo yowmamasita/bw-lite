@@ -72,9 +72,18 @@ async function vaultServer(q, r) {
     if (f.get('grant_type') === 'refresh_token' && !server.expired) return send(200, { access_token: f.get('refresh_token'), expires_in: 3600 });
     const user = users.get(f.get('username'));
     if (user?.hash !== f.get('password')) return send(400, { ErrorModel: { Message: 'Username or password is incorrect. Try again' } });
-    if (user.code && ![user.code, 'remembered'].includes(f.get('twoFactorToken'))) return send(400, { TwoFactorProviders2: { 0: null } });
+    const given = f.get('twoFactorToken'), by = f.get('twoFactorProvider');
+    if ((user.code || user.mail) && !(given && ((given === user.code && by === '0') || (given === user.mail && by === '1') || (given === 'remembered' && by === '5')))) {
+      if (given && by === '1') return send(400, { ErrorModel: { Message: 'Two-step token is invalid. Try again.' } });
+      return send(400, { TwoFactorProviders2: { ...(user.code && { 0: null }), ...(user.mail && { 1: { Email: 'm***@site.example' } }) } });
+    }
     if (user.device && f.get('newDeviceOtp') !== user.device) return send(400, { ErrorModel: { Message: 'New device verification required' } });
-    return send(200, { ...(user.code && { TwoFactorToken: 'remembered' }), access_token: jwt(user.email), refresh_token: jwt(user.email), expires_in: 3600, Key: user.protectedKey });
+    return send(200, { ...((user.code || user.mail) && { TwoFactorToken: 'remembered' }), access_token: jwt(user.email), refresh_token: jwt(user.email), expires_in: 3600, Key: user.protectedKey });
+  }
+  if (path === '/api/two-factor/send-email-login') {
+    const j = JSON.parse(text), user = users.get(j.email);
+    if (user?.hash !== j.masterPasswordHash || !q.headers['device-identifier']) return send(400, { message: 'Username or password is incorrect' });
+    return user.mail = String(100000 + ++user.mails), send(200);
   }
   if (synced) return send(200, synced);
   const user = users.get(JSON.parse(Buffer.from(q.headers.authorization.split('.')[1], 'base64url')).sub);
@@ -2398,6 +2407,76 @@ test('logging in to an added vault again repairs it, with the remembered second 
   await until('the list', () => has(p, '#search'));
   users.delete(work.email.toUpperCase());
   assert.equal((await storage(p, 'local')).accounts.length, 2, 'not added twice');
+  await p.close();
+});
+
+test('two-step login by email, also after the popup closed to read the mail', async () => {
+  const user = await addUser('mail@site.example', 'master four', { kdf: 0, kdfIterations: 5000 }, { mail: 'none yet', mails: 0 });
+  let p = await popupTab();
+  await button(p, 'Vaults (2)');
+  await button(p, 'Add vault');
+  await form(p, { Server: VAULT, Email: user.email, 'Master password': 'master four', Label: 'Mail' });
+  await button(p, 'Log in');
+  await shows(p, 'Code emailed to m***@site.example');
+  await p.close();
+  p = await popupTab();
+  await shows(p, 'Code emailed to m***@site.example');
+  assert.deepEqual(await p.eval(() => [...document.querySelectorAll('input')].map((i) => i.value)), [VAULT, user.email, '', 'Mail', ''], 'everything but the password');
+  assert.ok(!JSON.stringify([await storage(p, 'session'), await storage(p, 'local')]).includes('master four'), 'which is stored nowhere');
+  await form(p, { 'Master password': 'master four', 'Code emailed': '000000' });
+  await button(p, 'Log in');
+  await shows(p, 'Two-step token is invalid');
+  assert.equal(user.mails, 1, 'no more mail without asking');
+  await button(p, 'Send a new code');
+  await until('the second mail', () => user.mails === 2);
+  await until('an empty code field', () => p.eval(() => [...document.querySelectorAll('input')].at(-1).value === ''));
+  await form(p, { 'Code emailed': user.mail });
+  await button(p, 'Log in');
+  await until('the list', () => has(p, '#search'));
+  await reload(p);
+  await until('the list, not the login', () => has(p, '#search'));
+  // with an authenticator app too, that is what is asked for first
+  user.code = '654321';
+  await p.eval(async () => { const { accounts } = await chrome.storage.local.get('accounts'); delete accounts[2].twoFactorToken; await chrome.storage.local.set({ accounts }); });
+  await reload(p);
+  await button(p, 'Vaults (3)');
+  await button(p, 'Add vault');
+  await form(p, { Server: VAULT, Email: user.email, 'Master password': 'master four' });
+  await button(p, 'Log in');
+  await shows(p, 'Authenticator code');
+  assert.equal(user.mails, 2);
+  await button(p, 'Email me a code instead');
+  await shows(p, 'Code emailed to');
+  await button(p, 'Use the authenticator app instead');
+  await shows(p, 'Authenticator code');
+  assert.equal((await storage(p, 'session')).login, undefined, 'the mail is no longer waited for');
+  await button(p, 'Email me a code instead');
+  await shows(p, 'Code emailed to');
+  // another account: the code and its buttons are not for that one
+  await p.eval(() => { const i = document.querySelectorAll('input')[1]; i.value = 'other@site.example'; i.dispatchEvent(new Event('input')); });
+  assert.ok(!(await text(p)).includes('emailed') && !(await text(p)).includes('Send a new code'), 'asked for again');
+  assert.equal((await storage(p, 'session')).login, undefined);
+  await p.eval((e) => { document.querySelectorAll('input')[1].value = e; }, user.email);
+  await button(p, 'Log in');
+  await shows(p, 'Authenticator code');
+  // Cancel while the mail is being sent stays cancelled
+  let release;
+  server.delay = (path) => path.endsWith('send-email-login') && new Promise((r) => (release = r));
+  await button(p, 'Email me a code instead');
+  await until('the request', () => release);
+  await button(p, 'Cancel');
+  server.delay = null;
+  const mails = user.mails;
+  release();
+  await until('the mail', () => user.mails > mails);
+  await shows(p, 'Order is the autofill priority');
+  assert.equal((await storage(p, 'session')).login, undefined, 'cancelled');
+  await reload(p);
+  await until('the list after Cancel', () => has(p, '#search'));
+  await button(p, 'Vaults (3)');
+  await button(p, 'Remove', 2);
+  await button(p, 'Sure?');
+  await until('two vaults', async () => (await storage(p, 'local')).accounts.length === 2);
   await p.close();
 });
 
