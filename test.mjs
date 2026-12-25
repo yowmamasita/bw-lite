@@ -179,7 +179,7 @@ console.log('argon2id ok');
   await assert.rejects(bw.decrypt(`7.${bw.b64(flipped)}`, key));
   for (const at of [10, 40]) { const b = bw.unb64(text.slice(2)); b[at] ^= 1; await assert.rejects(bw.decrypt(`7.${bw.b64(b)}`, key), undefined, 'the header is covered too'); }
   await assert.rejects(cose.openItem(bw.unb64(text.slice(2)), key), /Not a vault item/);
-  await assert.rejects(bw.decrypt(text, orgKey), /upgraded in another app/);
+  await assert.rejects(bw.decrypt(text, orgKey), /changed in another app/);
   await assert.rejects(bw.encrypt(new Uint8Array(64), key), /Only text/);
   for (const data of [official.cipher.data.replace('"format_version":1', '"format_version":2'), 'no JSON', undefined]) assert.deepEqual(await open([{ ...official.cipher, data }]), [], 'another form is left out');
   assert.equal((await open([{ ...official.cipher, data: official.cipher.data.replace('format_version', 'format\\u005fversion') }])).length, 1);
@@ -187,10 +187,12 @@ console.log('argon2id ok');
 
   // a key from before an upgrade, or the other way round, writes nothing
   sent = null;
+  privateKey = `7.${bw.b64(await cose.wrapKey(orgKey, other))}`; // logged in again with the new key, the form is still the old one
   await assert.rejects(bw.saveCipher(s, other, login, { ...login, password: 'x' }), /older vault key/);
   await assert.rejects(bw.saveCipher(s, other, { ...list[1] }, { ...list[1], password: 'x' }), /older vault key/);
-  await assert.rejects(bw.saveCipher(s, orgKey, null, { name: 'x', uris: [] }), /upgraded in another app/);
-  privateKey = '2.a|b|c';
+  await assert.rejects(bw.saveCipher(s, orgKey, null, { name: 'x', uris: [] }), /changed in another app/);
+  privateKey = await bw.encrypt('of the account', orgKey); // V1, changed to another V1 key
+  await assert.rejects(bw.saveCipher(s, crypto.getRandomValues(new Uint8Array(64)), null, { name: 'x', uris: [] }), /changed in another app/);
   await assert.rejects(bw.saveCipher(s, key, null, { name: 'x', uris: [] }), /Log in again/);
   assert.equal(sent, null);
   globalThis.fetch = realFetch;

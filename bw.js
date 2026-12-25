@@ -57,7 +57,7 @@ export const stretch = async (mk) => concat(await hmac(mk, concat(te.encode('enc
 // --- EncString (type 2: AES-256-CBC + HMAC-SHA256; type 4: RSA-OAEP-SHA1) ---
 
 // Accounts made or upgraded since late 2026 (Bitwarden, Vaultwarden 1.38) are on V2 encryption: type 7, in cose.js.
-const UPGRADED = "This account's encryption was upgraded in another app. Log in again with Add vault using the same server and email";
+const CHANGED = "This account's encryption key was changed in another app. Log in again with Add vault using the same server and email";
 
 // A vault key as this file keeps it: 64 bytes, or a V2 key (see cose.js).
 export const isKey = (key) => key instanceof Uint8Array && (key.length === 64 || cose.isKey(key));
@@ -76,7 +76,7 @@ function cryptoKeys(key) {
 export async function decrypt(s, key) {
   const [type, rest] = [s.slice(0, s.indexOf('.')), s.slice(s.indexOf('.') + 1)];
   if (type === '7') {
-    if (!isV2(key)) throw new Error(UPGRADED);
+    if (!isV2(key)) throw new Error(CHANGED);
     return cose.decrypt(unb64(rest), key);
   }
   if (type !== '2' || isV2(key)) throw new Error(`Unsupported EncString type ${type}`);
@@ -283,9 +283,10 @@ export async function saveCipher(s, userKey, item, v) {
   if (item?.raw?.edit === false) throw new Error('This login is read-only');
   if (item && (!item.raw || typeof item.raw !== 'object' || !item.id)) throw new Error('Login data is incomplete; sync and try again');
   if (!v || !Array.isArray(v.uris)) throw new Error('Login URLs are invalid');
-  // Upgraded to V2 in another app while logged in here: the server would take what the old key encrypts, and no app could open it.
-  const v2 = isV2(userKey);
-  if (!!(await api(s, '/accounts/profile')).privateKey?.startsWith('7.') !== v2) throw new Error(UPGRADED);
+  // The account may have a new key by now (upgraded to V2 or changed in another app): the server would take what the old one
+  // encrypts, and no app could open it. The key that opens the account's private key is the right one.
+  const v2 = isV2(userKey), { privateKey } = await api(s, '/accounts/profile');
+  if (privateKey) await decrypt(privateKey, userKey).catch(() => { throw new Error(CHANGED); });
   // A form opened before the account got a new key: what it holds is under the old one, which no app could open any more.
   if (item?.key && !item.raw.organizationId) {
     const own = item.raw.key ? await decrypt(item.raw.key, userKey).catch(() => null) : userKey;

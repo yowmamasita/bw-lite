@@ -2570,10 +2570,10 @@ test('an account upgraded to V2 encryption elsewhere: says so and saves nothing 
     await button(p, 'new'); // before any sync could tell
     await form(p, { Name: 'Lost', Username: 'x', Password: 'y' });
     await button(p, 'Save');
-    await shows(p, 'encryption was upgraded in another app. Log in again');
+    await shows(p, 'encryption key was changed in another app. Log in again');
     await button(p, 'Cancel');
     await button(p, 'sync');
-    await shows(p, 'encryption was upgraded in another app. Log in again');
+    await shows(p, 'encryption key was changed in another app. Log in again');
     assert.equal(work.ciphers.size + ben.ciphers.size, count, 'nothing sent');
   } finally { [work.privateKey, ben.privateKey] = old; }
   await p.close();

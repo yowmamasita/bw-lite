@@ -672,7 +672,8 @@ async function saveItem(a, item, value, authorize = async () => true) {
   // of letting the server's lastKnownRevisionDate reject it.
   if (!await authorize()) return saved;
   // reading the answer needs it; found out only after sending, trying again would make a second login
-  if (!(await local.get(`${a.id}:profile`))[`${a.id}:profile`]) throw new Error('This vault has not been downloaded yet; sync and try again');
+  const { [`${a.id}:profile`]: profile } = await local.get(`${a.id}:profile`);
+  if (!profile?.privateKey || !await bw.decrypt(profile.privateKey, keys[a.id]).catch(() => null)) throw new Error('This vault has not been downloaded yet; sync and try again');
   let raw;
   try {
     raw = await bw.saveCipher(sess(a), keys[a.id], item, value); // outside the lock, like syncAccount
