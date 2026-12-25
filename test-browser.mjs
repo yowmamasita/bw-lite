@@ -2464,6 +2464,8 @@ test('two-step login by email, also after the popup closed to read the mail', as
   server.delay = (path) => path.endsWith('send-email-login') && new Promise((r) => (release = r));
   await button(p, 'Email me a code instead');
   await until('the request', () => release);
+  assert.deepEqual(await p.eval(() => [[...document.querySelectorAll('input')].every((i) => i.readOnly), [...document.querySelectorAll('button')].filter((x) => !x.hidden && !x.disabled).map((x) => x.textContent).at(-1),
+    [...document.querySelectorAll('form .link')].every((x) => x.disabled)]), [true, 'Cancel', true], 'nothing but Cancel until the answer');
   await button(p, 'Cancel');
   server.delay = null;
   const mails = user.mails;
@@ -2471,8 +2473,20 @@ test('two-step login by email, also after the popup closed to read the mail', as
   await until('the mail', () => user.mails > mails);
   await shows(p, 'Order is the autofill priority');
   assert.equal((await storage(p, 'session')).login, undefined, 'cancelled');
-  await reload(p);
-  await until('the list after Cancel', () => has(p, '#search'));
+  // once logged in the vault is added, so there is nothing to cancel any more
+  await button(p, 'Add vault');
+  await form(p, { Server: VAULT, Email: user.email, 'Master password': 'master four' });
+  await button(p, 'Log in');
+  await shows(p, 'Authenticator code');
+  await form(p, { 'Authenticator code': '654321' });
+  let go;
+  server.delay = (path) => path === '/api/sync' && new Promise((r) => (go = r));
+  await button(p, 'Log in');
+  await until('the first sync', () => go);
+  assert.ok(await p.eval(() => [...document.querySelectorAll('button')].find((x) => x.textContent === 'Cancel').disabled));
+  server.delay = null;
+  go();
+  await until('the list after logging in', () => has(p, '#search'));
   await button(p, 'Vaults (3)');
   await button(p, 'Remove', 2);
   await button(p, 'Sure?');

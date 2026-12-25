@@ -415,7 +415,13 @@ function loginView(waiting) {
     codeField.hidden = send.hidden = app.hidden = true;
     session.remove('login');
   };
-  const submit = (again) => run(btn, err, async () => {
+  // while a request runs only Cancel works, so its answer is always for what the form shows
+  const lock = (on) => {
+    for (const i of [server, email, pw, label, code]) i.readOnly = on;
+    send.disabled = app.disabled = on;
+  };
+  const submit = (again) => !btn.disabled && run(btn, err, async () => {
+    lock(true);
     const srv = server.value.trim().replace(/\/+$/, ''), mail = email.value.trim();
     // the same vault again (after a master password or KDF change elsewhere) is logged in again in place
     const old = accounts.find((a) => a.server === srv && a.email.toLowerCase() === mail.toLowerCase());
@@ -424,6 +430,7 @@ function loginView(waiting) {
     try {
       const r = await bw.login(srv, mail, pw.value, st.deviceId, again || given, old?.twoFactorToken);
       if (cancelled) return;
+      if (cancel) cancel.disabled = true; // the vault is being added
       await session.remove('login');
       const fields = { kdf: r.kdf, protectedKey: r.protectedKey, tokens: r.tokens, ...(r.twoFactorToken && { twoFactorToken: r.twoFactorToken }) };
       const a = old || { id: newId(), server: srv, email: mail, label: label.value.trim() || mail, ...fields };
@@ -439,11 +446,15 @@ function loginView(waiting) {
       ask({ server: srv, email: mail, label: label.value, message: e.message, kind: e.need, provider: e.provider, canEmail: e.canEmail, canApp: e.canApp, at: given ? need.at : Date.now() });
       if (given) code.value = typed;
       code.focus();
+    } finally {
+      lock(false);
+      if (cancel) cancel.disabled = false;
     }
   });
+  const cancel = accounts.length && h('button', { type: 'button', onclick: () => { cancelled = true; session.remove('login'); accountsView(); } }, 'Cancel');
   const form = h('form', { onsubmit: (e) => { e.preventDefault(); submit(); } },
     field('Server', server), field('Email', email), field('Master password', pw), field('Label', label), codeField, h('div', { className: 'inline' }, send, app),
-    h('div', { className: 'inline' }, btn, accounts.length && h('button', { type: 'button', onclick: () => { cancelled = true; session.remove('login'); accountsView(); } }, 'Cancel')), err);
+    h('div', { className: 'inline' }, btn, cancel), err);
   render(title(accounts.length ? 'Add vault' : 'BW Lite'), form);
   if (waiting) ask(waiting);
   (waiting ? pw : email).focus();
