@@ -152,7 +152,7 @@ chrome.commands.onCommand.addListener(async (command, tab) => {
 // often between the two steps of a two-step login
 async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, credentials) {
   if (!credentials || typeof credentials !== 'object') return;
-  let { username, password, href } = credentials;
+  let { username, password, href, guess } = credentials;
   if (!Number.isInteger(tabId) || !http(url) || typeof username !== 'string' || typeof password !== 'string') return;
   let page;
   try { page = new URL(url); } catch { return; }
@@ -161,11 +161,12 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
   const prev = old && now - old.at <= 60e3 && old.origin === origin ? old : null;
   if (!password) {
     // The code after a password, sent with the username still on the page or taken for one: the offer stands.
-    // Digits may also be another account's number, so a password on its own after them goes with them.
-    if (prev?.offer && (username === prev.username || /^\d{4,10}$/.test(username))) return session.set({ [key]: { ...prev, at: now, step: username } });
+    if (prev?.offer && username === prev.username) return session.set({ [key]: { ...prev, at: now } });
+    // Digits from a field nothing names: a code, or another account's number. A password on its own after them is nobody's.
+    if (prev?.offer && guess && /^\d{4,10}$/.test(username)) return session.set({ [key]: { ...prev, at: now, username: '' } });
     return session.set({ [key]: { at: now, username, url, origin } }); // username step of a two-step login
   }
-  username ||= prev?.step || prev?.username || '';
+  username ||= prev?.username || '';
   const v = await vault();
   if (!v.open || v.neverSave.includes(new URL(url).hostname)) return session.remove(key);
   const logins = forSite(v, url);
@@ -173,11 +174,13 @@ async function submitted({ tab: { id: tabId, url: tabUrl }, frameId, url }, cred
   const same = username ? logins.filter((i) => i.username.toLowerCase() === lower) : logins.length === 1 ? logins : [];
   if (logins.some((i) => i.password === password && (!username || i.username.toLowerCase() === lower)) || (!username && !same.length && logins.length)) {
     // e.g. the right password after a wrong one that is still being offered
-    await forgetOffer(tabId, undefined, true);
+    const offers = Object.entries(await session.get(null)).filter(([k, r]) => k.startsWith('save:') && r?.tabId === tabId).map(([k]) => k);
+    await session.remove([`bar:${tabId}`, ...offers]); // closes a window reviewing one, too
     chrome.tabs.sendMessage(tabId, { bwliteBar: false }, { frameId: 0 }).catch(() => {});
     return session.remove(key);
   }
-  const offer = same.length ? { kind: 'update', a: same[0].a, id: same[0].id, username: same[0].username } : { kind: 'add', username };
+  const offer = same.length ? { kind: 'update', a: same[0].a, id: same[0].id, username: same[0].username,
+    choices: same.map((i) => ({ a: i.a, id: i.id, name: i.name, username: i.username, was: i.password })) } : { kind: 'add', username };
   // domain: sign-in often lands on another subdomain (login.example.com -> app.example.com)
   await session.set({ [key]: { at: now, username, url, origin, offer: { ...offer, password, origin, domain: bw.baseDomain(page.hostname) } } });
   // a single-page app may have moved on before this was stored; onUpdated then found nothing to offer
@@ -209,14 +212,13 @@ async function offerSave(tabId, tab) {
   await session.set({ [`save:${key}`]: { ...p.offer, tabId, expires: Date.now() + 60e3 }, [`bar:${tabId}`]: key });
   chrome.tabs.sendMessage(tabId, { bwliteBar: key }, { frameId: 0 }).catch(() => session.remove(`save:${key}`));
 }
-// bar:<tabId> is the offer that tab's save bar shows. Its password goes with the bar, but not if its window is open, unless
-// `opened` (which closes that window).
-async function forgetOffer(tabId, onlyIf = () => true, opened = false) {
+// bar:<tabId> is the offer that tab's save bar shows. Its password goes with the bar, unless its window is open.
+async function forgetOffer(tabId, onlyIf = () => true) {
   const name = `bar:${tabId}`, { [name]: key } = await session.get(name);
   if (!key) return;
   const { [`save:${key}`]: offer } = await session.get(`save:${key}`);
   if (offer && !onlyIf(key, offer)) return;
-  await session.remove(offer?.opened && !opened ? name : [name, `save:${key}`]);
+  await session.remove(offer?.opened ? name : [name, `save:${key}`]);
 }
 chrome.tabs.onRemoved.addListener((tabId) => { session.remove(`pending:${tabId}`); forgetOffer(tabId); });
 

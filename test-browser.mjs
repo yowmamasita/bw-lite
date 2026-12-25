@@ -127,7 +127,7 @@ const siteHttp = http.createServer(site), siteHttps = https.createServer(tls, si
 const VAULT = `http://vault.example:${await listen(vaultHttp)}`, insecure = await listen(siteHttp), secure = await listen(siteHttps);
 const url = (host, path = '/login') => `https://${host}.example:${secure}${path}`;
 const plainUrl = (host, path = '/login') => `http://${host}.example:${insecure}${path}`;
-const HOSTS = ['vault', 'site', 'login.site', 'app.site', 'other', 'plain', 'new', 'step', 'show', 'spa', 'never', 'pk', 'frames', 'multi', 'hidden', 'steam', 'locked', 'reprompt', 'once', 'many', 'edit'].map((h) => `${h}.example`);
+const HOSTS = ['vault', 'site', 'login.site', 'app.site', 'other', 'plain', 'new', 'step', 'show', 'spa', 'never', 'pk', 'frames', 'multi', 'hidden', 'steam', 'locked', 'reprompt', 'once', 'twin', 'many', 'edit'].map((h) => `${h}.example`);
 
 // --- browsers: open(url), pages(), and per page eval(fn, ...args), click(selector), type(text), press(key), close() -----------------
 
@@ -567,12 +567,66 @@ test('an update never lands on a login that became another one', async () => {
   };
   await rename('newbie', 'bobby');
   await button(w, 'Update');
-  await shows(w, 'another username by now');
+  await shows(w, 'changed meanwhile');
   assert.equal((await decrypted(ben)).find((i) => i.username === 'bobby').password, 'pw-newer');
   await button(w, 'Not now');
   await gone(w);
   await rename('bobby', 'newbie');
   await q.close();
+  await p.close();
+});
+
+test('an update names its login, asks when there are several, and never replaces a newer password', async () => {
+  const ids = [];
+  for (const name of ['Wiki', 'Tracker']) ids.push(await addCipher(ben, { name, username: 'same@site', password: `pw-${name}`, uris: ['https://twin.example'] }));
+  const s = await popupTab();
+  await button(s, 'sync');
+  await until('the sync', async () => Object.values(await storage(s, 'session')).some((v) => typeof v === 'string' && v.includes('Tracker')));
+  const passwords = async () => { const all = await decrypted(ben); return ids.map((id) => all.find((i) => i.id === id).password); };
+  const change = async (pw, n) => {
+    const p = await visit(url('twin'));
+    await submitLogin(p, 'same@site', pw);
+    await waitAt(p, '/welcome');
+    await bar(p);
+    const w = await reviewSave(p);
+    await shows(w, 'Update the password for same@site?');
+    await w.eval((i) => { const x = document.querySelector('select'); x.value = [...x.options].find((o) => o.textContent.startsWith(i)).value; }, n);
+    return [p, w];
+  };
+  let [p, w] = await change('pw-changed', 'Tracker');
+  await button(w, 'Update');
+  await gone(w);
+  assert.deepEqual(await passwords(), ['pw-Wiki', 'pw-changed']);
+  await p.close();
+  [p, w] = await change('pw-older', 'Wiki');
+  const c = ben.ciphers.get(ids[0]);
+  c.login.password = await bw.encrypt('pw-newest', ben.key);
+  c.revisionDate = revision();
+  await button(s, 'sync');
+  await until('the newer password', async () => Object.values(await storage(s, 'session')).some((v) => typeof v === 'string' && v.includes('pw-newest')));
+  await button(w, 'Update');
+  await shows(w, 'changed meanwhile');
+  assert.deepEqual(await passwords(), ['pw-newest', 'pw-changed']);
+  await button(w, 'Not now');
+  await gone(w);
+  await p.close(); await s.close();
+});
+
+test('a PIN finished after pressing Show is saved whole', async () => {
+  const p = await visit(url('step', '/show'));
+  await p.click('#user'); await p.type('pinned');
+  await p.click('#pw'); await p.type('12');
+  await p.click('#show');
+  await p.click('#pw'); await p.press('Escape');
+  await p.eval(() => pw.setSelectionRange(99, 99));
+  await p.type('3456');
+  await p.click('#go');
+  await waitAt(p, '/welcome');
+  await bar(p);
+  const w = await reviewSave(p);
+  assert.equal(Object.values(await storage(w, 'session')).find((v) => v?.kind === 'add').password, '123456');
+  await button(w, 'Not now');
+  await gone(w);
   await p.close();
 });
 
@@ -698,8 +752,10 @@ test('a wrong password on offer is dropped once the right one is used, or the pa
   await until('the wrong password to be forgotten', async () => !await kept());
   await submitLogin(p, 'newbie', 'pw-wrong');
   await bar(p);
-  const w = await reviewSave(p); // also when it is being reviewed
+  const w = await reviewSave(p); // also when it is being reviewed, and another wrong one came after it
   await p.front();
+  await submitLogin(p, 'newbie', 'pw-wrong-too');
+  await bar(p);
   await submitLogin(p, 'newbie', 'pw-newer');
   await gone(w);
   await until('the wrong password to be forgotten', async () => !await kept());
@@ -1429,7 +1485,12 @@ test('passkey: a window opened on a stale vault shows what the sync brings', asy
   let release;
   const held = new Promise((r) => (release = r));
   server.delay = (path) => path === '/api/sync' && held;
-  const w = await nextWindow('#pk=', () => start(p, GET));
+  let w = await nextWindow('#pk=', () => start(p, GET));
+  assert.ok((await text(w)).includes('Use device or security key'), 'there is a way out while locked');
+  await button(w, 'Cancel');
+  assert.equal((await answer(p)).error, 'NotAllowedError');
+  await gone(w);
+  w = await nextWindow('#pk=', () => start(p, GET));
   await form(w, { 'Master password': 'master one' });
   await button(w, 'Unlock');
   await shows(w, 'No passkey for hidden.example');

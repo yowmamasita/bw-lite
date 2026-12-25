@@ -444,8 +444,9 @@ function unlockView() {
     field(`Master password${todo.length > 1 ? ' (tried on every locked vault)' : ''}`, pw),
     h('p', { className: 'muted' }, `Locked: ${todo.map((a) => a.label).join(', ')}`),
     h('div', { className: 'inline' }, btn, unlocked().length && h('button', { type: 'button', onclick: vaultView }, 'Skip')), err);
-  app.replaceChildren(title('BW Lite'), form, h('button', { className: 'link', onclick: accountsView }, 'Vaults'));
+  app.replaceChildren(title('BW Lite'), form, pk ? elsewhere() : h('button', { className: 'link', onclick: accountsView }, 'Vaults'));
   pw.focus();
+  if (pk) fitWindow();
 }
 
 function accountsView() {
@@ -906,6 +907,11 @@ async function fitWindow() {
   } catch {}
 }
 
+// The ways out of a passkey window, also while the vaults are locked.
+const elsewhere = () => h('div', { className: 'inline' },
+  h('button', { type: 'button', onclick: () => answer({ fallback: true }) }, 'Use device or security key'),
+  h('button', { type: 'button', onclick: () => answer(CANCEL) }, 'Cancel'));
+
 // ponytail: user verification is the unlocked vault plus this click, and the master password for a re-prompt login.
 function passkeyView() {
   const { kind, rpId, origin, options: o } = pk;
@@ -933,13 +939,10 @@ function passkeyView() {
   const mine = vault.flatMap((i) => (i.passkeys || []).filter((p) => typeof p.rpId === 'string' && p.rpId.toLowerCase() === rpId).map((p) => {
     try { return { i, p, id: bw.b64u(bw.credIdBytes(p.credentialId)) }; } catch { return null; }
   }).filter(Boolean));
-  const others = h('div', { className: 'inline' },
-    h('button', { type: 'button', onclick: () => answer({ fallback: true }) }, 'Use device or security key'),
-    h('button', { type: 'button', onclick: () => answer(CANCEL) }, 'Cancel'));
   const show = (heading, text, rows, extra = '') =>
     (app.replaceChildren(title(heading), h('p', { className: 'muted' }, text, ' ',
       locked().length && h('button', { className: 'link', onclick: unlockView }, `${locked().length} locked`)),
-    h('div', { id: 'passkeys', className: 'list' }, rows), extra, others, err), fitWindow());
+    h('div', { id: 'passkeys', className: 'list' }, rows), extra, elsewhere(), err), fitWindow());
 
   if (kind === 'get') {
     const allow = ids(o.allowCredentials);
@@ -991,15 +994,22 @@ function saveView() {
   const valid = () => sv && sv.expires === expires && Number.isFinite(expires) && expires > Date.now();
   saveTimer = setTimeout(() => sv?.expires === expires && close(), Math.max(0, expires - Date.now()));
   const target = kind === 'add' && unlocked().length > 1 && h('select', {}, unlocked().map((a) => h('option', { value: a.id }, a.label)));
+  // the logins an update can mean: the same username may be saved for several apps of one site
+  const choices = (kind === 'update' && sv.choices || []).filter((c) => keys[c.a]);
+  const label = (c) => `${c.name || '(no name)'}${accounts.length > 1 ? ` · ${acct(c.a)?.label}` : ''}`;
+  const which = choices.length > 1 && h('select', {}, choices.map((c, n) => h('option', { value: n }, label(c))));
   const save = h('button', {
     className: 'primary',
     onclick: () => run(save, err, async () => {
       if (saveCancelled || !valid()) return close();
-      const a = acct(sv.a || (target ? target.value : unlocked()[0].id));
+      const choice = choices[which ? which.value : 0];
+      if (kind === 'update' && !choice) return close();
+      const a = acct(choice?.a || (target ? target.value : unlocked()[0].id));
       if (!a || !keys[a.id]) return close();
-      const item = kind === 'update' ? await loadItem(sv) : null;
+      const item = choice ? await loadItem(choice) : null;
       if (!valid()) return close();
-      if (item && item.username !== username) throw new Error('This login has another username by now; update it by hand');
+      if (item?.password === password) return close(); // saved elsewhere meanwhile
+      if (item && (item.username !== choice.username || item.password !== choice.was)) throw new Error('This login changed meanwhile; update it by hand');
       const saved = await saveItem(a, item, item ? { ...item, password }
         : { name: new URL(origin).hostname, username, password, totp: '', notes: '', uris: [origin] }, valid);
       if (!saved) return close();
@@ -1019,6 +1029,7 @@ function saveView() {
   app.replaceChildren(
     h('div', { className: 'bar' }, h('span', { className: 'brand' }, 'BW Lite')),
     h('p', {}, kind === 'add' ? `Save the login${username ? ` for ${username}` : ''}?` : `Update the password for ${username || 'this login'}?`),
+    choices.length === 1 && h('p', { className: 'muted' }, label(choices[0])), which && field('Login', which),
     h('div', { className: 'inline' }, target, save, never, h('button', { onclick: close }, 'Not now')), err);
 }
 

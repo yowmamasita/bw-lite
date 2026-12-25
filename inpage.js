@@ -14,24 +14,31 @@ if (!globalThis.bwliteFill) {
   // ponytail: fields inside shadow DOM aren't seen.
   // Password fields, so one switched to text by a "show password" button still counts. A page may also reuse the element
   // for something else (the code of the next step), which changes more than its type.
-  const passwords = new WeakMap(), submitted = new WeakMap(); // the latter: field -> password sent
+  const passwords = new WeakMap(), submitted = new WeakSet(), emptied = new WeakSet(); // sent; and then emptied by the page
   const identity = (i) => [i.name, i.id, i.autocomplete, i.inputMode, i.maxLength, i.placeholder].join('\n');
   // Some sites mask a one-time code like a password. The attribute, because Firefox's property hides that value.
   const isCode = (i) => {
     const kind = i.getAttribute('autocomplete') || '', name = `${i.name} ${i.id}`;
     return /one-time-code/i.test(kind) || (!/password/i.test(kind) && !/passw|pwd/i.test(name) && /(^|[^a-zA-Z])t?otp|O(TP|tp)|2fa|2FA|mfa|M(FA|fa)/.test(name));
   };
-  // Digits in an unmasked field that already sent another password are the next step's code, not a second try.
+  // Digits in an unmasked field that sent a password and was then emptied by the page are the next step's code.
   const isPassword = (i) => !isCode(i) && (i.type === 'password' || (i.type === 'text' && passwords.get(i) === identity(i)
-    && !(submitted.has(i) && submitted.get(i) !== i.value && /^\d{4,10}$/.test(i.value))));
+    && !(emptied.has(i) && /^\d{4,10}$/.test(i.value))));
+  const noteEmpty = (i) => submitted.has(i) && !i.value && emptied.add(i);
+  document.addEventListener('keydown', (e) => noteEmpty(e.target), true);
+  document.addEventListener('input', (e) => e.isTrusted && !e.target.value && submitted.delete(e.target), true); // emptied by hand
   const loginFields = (loose) => {
     const root = document.activeElement?.closest('form') || document;
     const all = [...root.querySelectorAll('input')].filter(visible);
-    for (const i of all) if (i.type === 'password') passwords.set(i, identity(i));
+    for (const i of all) {
+      noteEmpty(i);
+      if (i.type === 'password') passwords.set(i, identity(i));
+    }
     const pw = all.find(isPassword);
     const texts = (pw ? all.slice(0, all.indexOf(pw)) : all).filter((i) => ['text', 'email', 'tel'].includes(i.type) && !isPassword(i));
-    const user = pw ? texts.at(-1) : texts.find((i) => i.type === 'email' || /user|email|login/i.test(i.autocomplete + i.name + i.id)) || (loose && texts.length === 1 ? texts[0] : undefined);
-    return { all, user, pw };
+    const named = texts.find((i) => i.type === 'email' || /user|email|login/i.test(i.autocomplete + i.name + i.id));
+    const user = pw ? texts.at(-1) : named || (loose && texts.length === 1 ? texts[0] : undefined);
+    return { all, user, pw, guess: !pw && user !== named };
   };
 
   let filling = false; // the fill focuses the fields; that must not reopen the menu under them
@@ -109,12 +116,12 @@ if (!globalThis.bwliteFill) {
 
   // --- logins being submitted: background.js offers to save them after the page navigates
   function capture() {
-    const { all, user } = loginFields(true);
+    const { all, user, guess } = loginFields(true);
     const pws = all.filter((i) => isPassword(i) && i.value);
-    for (const i of pws) submitted.set(i, i.value);
+    for (const i of pws) submitted.add(i), emptied.delete(i);
     const username = user?.value.trim() || '';
     // no password yet: the username step of a two-step login, remembered for the password step
-    if (pws.length || username) chrome.runtime.sendMessage({ bwliteSubmit: { username, password: pws.at(-1)?.value || '', href: location.href } }).catch(() => {});
+    if (pws.length || username) chrome.runtime.sendMessage({ bwliteSubmit: { username, password: pws.at(-1)?.value || '', href: location.href, guess } }).catch(() => {});
   }
   document.addEventListener('submit', capture, true);
   document.addEventListener('keydown', (e) => e.key === 'Enter' && e.target instanceof HTMLInputElement && capture(), true);

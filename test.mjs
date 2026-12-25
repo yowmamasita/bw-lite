@@ -438,10 +438,15 @@ assert.ok(sentTabs.length > before, 'the current-origin login can create a save 
   const page = { tab: { id: 9 }, frameId: 0, url: 'https://two.example/login' };
   const pending = () => sessionStore.data.get('pending:9');
   await sendRuntime({ bwliteSubmit: { username: 'frank', password: 'wrong' } }, page);
-  await sendRuntime({ bwliteSubmit: { username: '12345678', password: '' } }, page);
+  await sendRuntime({ bwliteSubmit: { username: '12345678', password: '', guess: true } }, page);
   assert.equal(pending().offer.username, 'frank', 'a code after the password keeps the offer');
   await sendRuntime({ bwliteSubmit: { username: '', password: 'theirs' } }, page);
-  assert.deepEqual([pending().offer.username, pending().offer.password], ['12345678', 'theirs']);
+  assert.deepEqual([pending().offer.kind, pending().offer.username], ['update', 'bob'],
+    'a password after a code or a number is given to neither name, only to the one login the site has');
+  await sendRuntime({ bwliteSubmit: { username: 'frank', password: 'wrong' } }, page);
+  await sendRuntime({ bwliteSubmit: { username: '12345678', password: '', guess: false } }, page);
+  await sendRuntime({ bwliteSubmit: { username: '', password: 'theirs' } }, page);
+  assert.deepEqual([pending().offer.username, pending().offer.password], ['12345678', 'theirs'], 'a number in a username field is a username');
   await sessionStore.remove('pending:9');
 }
 { // a login in a frame: the page around it may have moved on before the offer was stored, or not at all yet
