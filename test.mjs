@@ -211,12 +211,23 @@ console.log('argon2id ok');
     // no answer to the second look: a site waiting for its passkey gets it soon. A login of an organization isn't under this key, so there is none.
     let looks = 0;
     globalThis.fetch = async (_u, o) => (o.method === 'POST' || o.method === 'PUT' || !looks++ ? { ok: true, text: async () => JSON.stringify(o.method === 'GET' ? { privateKey: mine } : { id: 'n' }) } : new Promise(() => {}));
-    const began = Date.now();
-    assert.equal((await bw.saveCipher(s, v1, null, { name: 'x', uris: [], passkey })).id, 'n');
-    assert.ok(Date.now() - began < 5000);
+    const { setTimeout: wait } = globalThis, waits = [];
+    globalThis.setTimeout = (f, ms) => (waits.push(ms), wait(f, ms / 1000));
+    try {
+      assert.equal((await bw.saveCipher(s, v1, null, { name: 'x', uris: [], passkey })).id, 'n');
+      looks = 0; // anything else waits longer, then says so
+      await assert.rejects(bw.saveCipher(s, v1, null, { name: 'x', uris: [] }), /^Error: Saved, but the server did not answer/);
+    } finally { globalThis.setTimeout = wait; }
+    assert.deepEqual(waits, [3000, 20e3]);
     looks = 0;
     await bw.saveCipher(s, v1, { id: 'o', key: orgKey, uris: [], raw: { id: 'o', organizationId: 'o', login: {} } }, { name: 'x', uris: [] });
     assert.equal(looks, 1);
+    // no request but the download of the vault may hang for good
+    const limits = {};
+    globalThis.fetch = async (u, o) => { limits[`${o.method} ${new URL(u).pathname.split('/').at(-1)}`] = !!o.signal; return { ok: true, text: async () => JSON.stringify({ id: 'n', privateKey: mine }) }; };
+    await bw.saveCipher(s, v1, null, { name: 'x', uris: [] });
+    await bw.api(s, '/sync');
+    assert.deepEqual(limits, { 'GET profile': true, 'POST ciphers': true, 'GET sync': false });
     globalThis.fetch = fetchNow;
   }
   // a new login whose answer is lost may be there already; one that was refused is not

@@ -19,6 +19,7 @@ const [mode, modeKey] = location.hash.slice(1).split('=');
 let pk, sv;
 let saveCancelled = false;
 let saveTimer;
+let saveSent = false; // the save went out: its window stays until there is an answer to read
 
 function h(tag, props = {}, ...kids) {
   const el = document.createElement(tag);
@@ -165,6 +166,7 @@ async function start() {
     // be active now, and never allow a web page to frame this view.
     if (!Number.isInteger(sv.tabId) || window !== top) return closeSave();
     tab = { id: sv.tabId, url: sv.origin };
+    saveTimer = setTimeout(closeSave, sv.expires - Date.now());
   } else if (window !== top) return; // a web page framing the full popup gets nothing
   pageUrl = /^https?:\/\//i.test(tab?.url) ? tab.url : null;
   host = pageUrl && new URL(pageUrl).hostname;
@@ -199,7 +201,9 @@ async function start() {
   const waiting = !mode && Date.now() - s.login?.at < CODE_LASTS && s.login;
   if (!accounts.length) return loginView(waiting);
   if (!unlocked().length) return waiting ? loginView(waiting) : unlockView();
-  const problems = await loadVaults(await session.get(null)); // not s: another window may have synced since
+  const loading = loadVaults(await session.get(null)); // not s: another window may have synced since
+  // an offer can be shown without the lists, so a server that doesn't answer must not keep its window empty
+  const problems = await (mode === 'save' ? Promise.race([loading, new Promise((r) => setTimeout(r, 3000))]) : loading);
   if (waiting) return loginView(waiting);
   vaultView();
   if (problems) status(problems);
@@ -909,7 +913,7 @@ function closeSave() {
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'session') return;
   const has = (key) => Object.prototype.hasOwnProperty.call(changes, key);
-  if (mode === 'save' && has(`save:${modeKey}`) && changes[`save:${modeKey}`].newValue === undefined) return closeSave();
+  if (mode === 'save' && has(`save:${modeKey}`) && changes[`save:${modeKey}`].newValue === undefined && !saveSent) return closeSave();
   if (mode === 'pk' && has(`pk:${modeKey}`) && changes[`pk:${modeKey}`].newValue === undefined) return answer(CANCEL);
   let other = false; // another window changed a list
   for (const [k, v] of Object.entries(changes)) { // or logged in again with a new key
@@ -1050,17 +1054,20 @@ function passkeyView() {
 function saveView() {
   if (mode !== 'save' || !sv) return closeSave();
   const { kind, username, password, origin } = sv;
-  const expires = sv.expires;
+  const offer = sv;
+  let expires = sv.expires;
   const err = h('p', { className: 'err' });
   const close = closeSave;
-  const valid = () => sv && sv.expires === expires && Number.isFinite(expires) && expires > Date.now();
-  saveTimer = setTimeout(() => sv?.expires === expires && close(), Math.max(0, expires - Date.now()));
+  const live = () => sv === offer && !saveCancelled;
+  const valid = () => live() && expires > Date.now();
   // Asks the server first: another window's save may not have reached the list. The other vaults' lists are only as new as their
   // last sync, so a match there asks instead of dropping the login; they are read from the session because one may have been
   // unlocked after this window opened.
   let anyway; // the vault that was asked about
   const isSaved = async (a) => {
-    await syncAccount(a);
+    let timer;
+    await Promise.race([syncAccount(a), new Promise((_, no) => { timer = setTimeout(() => no(new Error(`${a.label}: the server does not answer. Nothing was saved; try again`)), 20e3); })])
+      .finally(() => clearTimeout(timer));
     const lists = await session.get(accounts.map((x) => `${x.id}:list`));
     const has = ({ id }) => JSON.parse(lists[`${id}:list`] || '[]').some((i) => i.password === password
       && (i.username || '').toLowerCase() === (username || '').toLowerCase() && bw.matches(i, `${origin}/`, equiv.get(id)));
@@ -1081,22 +1088,28 @@ function saveView() {
   const save = h('button', {
     className: 'primary',
     onclick: () => run(save, err, async () => {
-      if (saveCancelled || !valid()) return close();
-      const choice = choices[which ? which.value : 0];
-      if (kind === 'update' && !choice) return close();
-      const a = acct(choice?.a || (target ? target.value : unlocked()[0].id));
-      if (!a || !keys[a.id]) return close();
-      const item = choice ? await loadItem(choice) : null;
       if (!valid()) return close();
-      if (item?.password === password) return close(); // saved elsewhere meanwhile
-      if (item && (item.username !== choice.username || item.rev !== choice.rev)) throw new Error('This login changed meanwhile; update it by hand');
-      // one at a time, so that the second of two tabs offering a login sees it saved
-      const saved = await withLock('bwlite:offer', async () => !(!item && await isSaved(a)) && saveItem(a, item, item ? { ...item, password }
-        : { name: new URL(origin).hostname, username, password, totp: '', notes: '', uris: [origin] }, valid));
-      if (!saved) return close();
-      close();
+      clearTimeout(saveTimer); // pressed in time, so it no longer runs out
+      try { await send(); } catch (e) {
+        if (live()) expires = Date.now() + 60e3, saveTimer = setTimeout(close, 60e3); // time to read it and try again
+        throw e;
+      } finally { saveSent = false; }
     }),
   }, kind === 'add' ? 'Save' : 'Update');
+  const send = async () => {
+    const choice = choices[which ? which.value : 0];
+    if (kind === 'update' && !choice) return close();
+    const a = acct(choice?.a || (target ? target.value : unlocked()[0].id));
+    if (!a || !keys[a.id]) return close();
+    const item = choice ? await loadItem(choice) : null;
+    if (!live()) return close();
+    if (item?.password === password) return close(); // saved elsewhere meanwhile
+    if (item && (item.username !== choice.username || item.rev !== choice.rev)) throw new Error('This login changed meanwhile; update it by hand');
+    // one at a time, so that the second of two tabs offering a login sees it saved
+    await withLock('bwlite:offer', async () => !(!item && await isSaved(a)) && saveItem(a, item, item ? { ...item, password }
+      : { name: new URL(origin).hostname, username, password, totp: '', notes: '', uris: [origin] }, async () => live() && (saveSent = true)));
+    close();
+  };
   const never = kind === 'add' && h('button', {
     title: `Never offer to save logins for ${new URL(origin).hostname}`,
     onclick: async () => {

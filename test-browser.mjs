@@ -835,6 +835,51 @@ test('an offer sees a login saved where its window could not', async () => {
   }
 });
 
+test('an offer whose save is on its way stays until the answer, and a vault that does not load does not keep it empty', async () => {
+  const any = await popupTab();
+  const offer = async (name) => {
+    const p = await visit(url('new'));
+    await submitLogin(p, name, 'pw-slow');
+    await waitAt(p, '/welcome');
+    await bar(p);
+    return p;
+  };
+  const p = await offer('slowly');
+  await any.eval(async (ms) => { // about to run out
+    const all = await chrome.storage.session.get(null);
+    for (const k in all) if (k.startsWith('save:')) await chrome.storage.session.set({ [k]: { ...all[k], expires: Date.now() + ms } });
+  }, 4000);
+  const w = await reviewSave(p);
+  let release;
+  const held = new Promise((r) => (release = r)), before = server.log.length;
+  try {
+    server.delay = (path) => path === '/api/ciphers' && held;
+    server.fail = (path) => path === '/api/ciphers' && { status: 502, body: {} };
+    await button(w, 'Save');
+    await until('the save', () => server.log.slice(before).includes('POST /api/ciphers'));
+    await any.eval(async () => chrome.storage.session.remove(Object.keys(await chrome.storage.session.get(null)).filter((k) => k.startsWith('save:')))); // the site's next page made it moot
+    await sleep(4200);
+    release();
+    await shows(w, 'may have been saved');
+  } finally { release(); Object.assign(server, { delay: null, fail: null }); }
+  await w.close(); await p.close();
+
+  const q = await offer('unloaded');
+  const { accounts } = await storage(any, 'local'), id = accounts.find((a) => a.email === work.email).id;
+  await any.eval(async (i) => { await chrome.storage.session.remove(`${i}:list`); await chrome.storage.local.remove(`${i}:index5`); }, id);
+  try {
+    server.delay = (path) => path === '/api/sync' && new Promise(() => {});
+    const x = await reviewSave(q);
+    await shows(x, 'Save the login for unloaded?');
+    await button(x, 'Not now');
+    await gone(x);
+  } finally { server.delay = null; }
+  await reload(any);
+  await button(any, 'sync');
+  await until('both lists', async () => Object.keys(await storage(any, 'session')).filter((k) => k.endsWith(':list')).length === 2);
+  await any.close(); await q.close();
+});
+
 test('the same login again is not offered; a changed password is an update', async () => {
   const p = await visit(url('new'));
   await submitLogin(p, 'newbie', 'pw-new');

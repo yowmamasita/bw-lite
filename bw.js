@@ -192,6 +192,7 @@ export async function api(s, path, method = 'GET', body) {
   if (Date.now() > s.tokens.expires - 60e3) await s.onTokens?.((s.tokens = await refresh(s.server, s.tokens.refresh)));
   const r = await fetch(urls(s.server).api + path, {
     method, body: body && JSON.stringify(body),
+    signal: path.startsWith('/sync') ? undefined : AbortSignal.timeout(30e3), // a big vault may take longer
     cache: 'no-store', // nothing of it on disk, and Chrome downloads two vaults of one server at the same time
     headers: { ...CLIENT, Authorization: `Bearer ${s.tokens.access}`, ...(body && { 'Content-Type': 'application/json' }) },
   });
