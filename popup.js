@@ -858,7 +858,7 @@ function editView(item) {
   const user = h('input', { value: item?.username || '' });
   const hidden = item?.viewPassword === false; // hidden by an organization policy: left empty, the saved one is kept
   const pass = h('input', { type: 'password', value: hidden ? '' : item?.password || '', placeholder: hidden ? 'Hidden by your organization' : null });
-  const totp = h('input', { value: item?.totp || '', placeholder: 'Secret or otpauth:// URI' });
+  const totp = h('input', { value: item?.totp || '', placeholder: 'Secret, otpauth:// or steam:// URI' });
   const uris = h('textarea', { rows: 2, value: (item ? item.uris : host ? [new URL(tab.url).origin] : []).join('\n'), placeholder: 'One URL per line' });
   const notes = h('textarea', { rows: 3, value: item?.notes || '' });
   const target = !item && unlocked().length > 1 && h('select', {}, unlocked().map((a) => h('option', { value: a.id }, a.label)));
@@ -876,7 +876,7 @@ function editView(item) {
       if (readOnly) return;
       run(btn, err, async () => {
         const secret = totp.value.trim();
-        if (secret && secret !== item?.totp?.trim()) await bw.totp(secret); // reject a bad new secret; one we can't read (Steam) stays editable
+        if (secret && secret !== item?.totp?.trim()) await bw.totp(secret); // reject a new secret we can't read
         const a = acct(item?.a || (target ? target.value : unlocked()[0].id));
         if (!await saveItem(a, item, {
           name: name.value.trim(), username: user.value, password: hidden && !pass.value ? item.password : pass.value, totp: secret, notes: notes.value,

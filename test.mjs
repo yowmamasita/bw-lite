@@ -59,6 +59,11 @@ await assert.rejects(bw.totp('otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&period=-1
 await assert.rejects(bw.totp('otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&period=999999999'), /period/i);
 await assert.rejects(bw.totp('otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&algorithm=MD5'), /algorithm/i);
 await assert.rejects(bw.totp('otpauth://totp/x?secret=&digits=6'), /secret/i);
+// Steam Guard keys: HMAC-SHA1 in Steam's own alphabet, 5 characters (vectors from Bitwarden's SDK)
+assert.equal((await bw.totp('steam://HXDMVJECJJWSRB3HWIZR4IFUGFTMXBOZ', Date.parse('2023-01-01T00:00:00Z'))).code, '7W6CJ');
+assert.equal((await bw.totp('StEam://HXDMVJECJJWSRB3HWIZR4IFUGFTMXBOZ', Date.parse('2023-01-01T00:00:00Z'))).code, '7W6CJ');
+assert.equal((await bw.totp('steam://JBSWY3DPEHPK3PXP', 59e3)).code, '2YXGV');
+await assert.rejects(bw.totp('steam://not a secret!'), /secret/i);
 const k = crypto.getRandomValues(new Uint8Array(64));
 assert.equal(new TextDecoder().decode(await bw.decrypt(await bw.encrypt('héllo', k), k)), 'héllo');
 await assert.rejects(bw.decrypt(await bw.encrypt('x', k), crypto.getRandomValues(new Uint8Array(64))), /MAC mismatch/);

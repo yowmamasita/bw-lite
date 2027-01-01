@@ -2507,7 +2507,7 @@ test('edit: URL match types stay with their URLs', async () => {
 
 test('a re-prompt login whose code cannot be made says so', async () => {
   const c = [...ben.ciphers.values()].find((x) => x.login.totp && !x.reprompt && x.login.uris.length === 1 && x.name);
-  const id = await addCipher(ben, { name: 'Odd', username: 'odd', totp: 'steam://JBSWY3DP', uris: [], reprompt: 1 });
+  const id = await addCipher(ben, { name: 'Odd', username: 'odd', totp: 'not base32!', uris: [], reprompt: 1 });
   assert.ok(c);
   const p = await popupTab();
   const n = server.log.length;
@@ -2519,6 +2519,16 @@ test('a re-prompt login whose code cannot be made says so', async () => {
   await button(p, 'Continue');
   await shows(p, 'Bad TOTP secret');
   ben.ciphers.delete(id);
+  await p.close();
+});
+
+test('a steam:// key shows a Steam Guard code, not six digits', async () => {
+  const p = await popupTab();
+  await noteCopies(p);
+  await p.eval(() => { const q = document.getElementById('search'); q.value = 'steam'; q.dispatchEvent(new Event('input')); });
+  await until('the Steam code', () => p.eval(() => /^[2-9A-Z]{5} · \d+s$/.test(document.querySelector('.totp')?.textContent ?? '')));
+  await p.eval(() => document.querySelector('.totp').click());
+  await until('the copy', () => p.eval(() => /^[2-9A-Z]{5}$/.test(window.copied.at(-1) ?? '')));
   await p.close();
 });
 
