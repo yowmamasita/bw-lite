@@ -579,9 +579,14 @@ function base32(s) {
   return Uint8Array.from(bits.match(/.{8}/g) || [], (b) => parseInt(b, 2));
 }
 
+// Steam Guard codes are HMAC-SHA1 too, but printed in Steam's own alphabet
+const STEAM_CHARS = '23456789BCDFGHJKMNPQRTVWXY';
+
 export async function totp(secret, now = Date.now()) {
   if (typeof secret !== 'string' || !secret.trim()) throw new Error('Bad TOTP secret');
+  const steam = /^steam:\/\//i.test(secret);
   let algo = 'SHA-1', digits = 6, period = 30;
+  if (steam) { secret = secret.slice(8); digits = 5; } // Steam is always HMAC-SHA1, 5 characters, 30 seconds
   if (/^otpauth:/i.test(secret)) {
     const q = new URL(secret).searchParams;
     secret = q.get('secret') || '';
@@ -591,7 +596,7 @@ export async function totp(secret, now = Date.now()) {
     digits = q.has('digits') ? Number(q.get('digits')) : 6;
     period = q.has('period') ? Number(q.get('period')) : 30;
   }
-  if (![6, 8].includes(digits)) throw new Error('Unsupported TOTP digits');
+  if (!steam && ![6, 8].includes(digits)) throw new Error('Unsupported TOTP digits');
   if (!Number.isSafeInteger(period) || period <= 0 || period > 86400) throw new Error('Bad TOTP period');
   const key = base32(secret);
   if (!key.length) throw new Error('Bad TOTP secret');
@@ -599,6 +604,11 @@ export async function totp(secret, now = Date.now()) {
   for (let t = Math.floor(now / 1000 / period), i = 7; i >= 0; i--, t = Math.floor(t / 256)) counter[i] = t & 0xff;
   const h = await hmac(key, counter, algo);
   const o = h[h.length - 1] & 0xf;
-  const n = (((h[o] & 0x7f) << 24) | (h[o + 1] << 16) | (h[o + 2] << 8) | h[o + 3]) % 10 ** digits;
-  return { code: String(n).padStart(digits, '0'), remaining: period - (Math.floor(now / 1000) % period) };
+  let n = ((h[o] & 0x7f) << 24) | (h[o + 1] << 16) | (h[o + 2] << 8) | h[o + 3];
+  let code;
+  if (steam) {
+    code = '';
+    while (code.length < digits) { code += STEAM_CHARS[n % STEAM_CHARS.length]; n = Math.floor(n / STEAM_CHARS.length); }
+  } else code = String(n % 10 ** digits).padStart(digits, '0');
+  return { code, remaining: period - (Math.floor(now / 1000) % period) };
 }
